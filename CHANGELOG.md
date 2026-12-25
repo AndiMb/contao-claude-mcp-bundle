@@ -1,5 +1,10 @@
 # Änderungen
 
+## 0.2.0 (Beta)
+- Sammelfreigabe: bis zu 25 Änderungen in einer Vorschau, mit einem Ja ganz oder gar nicht ausgeführt
+- Website-Prüfung: kaputte interne Links, fehlende Bilder, sichtbare Seiten ohne sichtbaren Artikel, fehlende Alternativtexte, abgelaufene Einträge
+- Automatische Tests auf GitHub, jede Woche mit dem neuesten Contao 5.7
+
 ## 0.1.2
 - Klammern und andere Sonderzeichen in der Übersicht richtig anzeigen
 

@@ -398,17 +398,24 @@ final class ContentService
         $this->setLive($type, $id, $live);
         $result = ['vorher' => $before ? 'sichtbar' : 'nicht sichtbar', 'nachher' => $live ? 'sichtbar' : 'nicht sichtbar'];
 
+        return $result + $this->publishWarning($type, $id);
+    }
+
+    /** Hinweis, wenn etwas veröffentlicht ist, Besucher es aber trotzdem nicht sehen. */
+    public function publishWarning(string $type, int $id): array
+    {
+        if (!\in_array($type, ['page', 'article'], true) || !$this->isLive(Schema::type($type), $this->row($type, $id))) {
+            return [];
+        }
+
         // Eine Seite ohne veröffentlichten Artikel ist öffentlich leer.
-        if ('page' === $type && $live) {
+        if ('page' === $type) {
             $hidden = $this->db->fetchAllAssociative('SELECT id, title FROM tl_article WHERE pid=? AND published=0', [$id]);
-            $hidden && $result['achtung'] = ['text' => 'Diese Artikel der Seite sind noch nicht veröffentlicht und erscheinen nicht:', 'artikel' => $hidden];
+
+            return $hidden ? ['achtung' => ['text' => 'Diese Artikel der Seite sind noch nicht veröffentlicht und erscheinen nicht:', 'artikel' => $hidden]] : [];
         }
 
-        if ('article' === $type && $live && !$this->db->fetchOne('SELECT p.published FROM tl_page p JOIN tl_article a ON a.pid=p.id WHERE a.id=?', [$id])) {
-            $result['achtung'] = 'Die Seite dieses Artikels ist nicht veröffentlicht.';
-        }
-
-        return $result;
+        return $this->db->fetchOne('SELECT p.published FROM tl_page p JOIN tl_article a ON a.pid=p.id WHERE a.id=?', [$id]) ? [] : ['achtung' => 'Die Seite dieses Artikels ist nicht veröffentlicht.'];
     }
 
     public function move(string $type, int $id, int $parent, string|null $parentType, int|null $after): array
@@ -580,14 +587,23 @@ final class ContentService
     }
 
     /** Stand, auf den sich ein Freigabecode bezieht. */
-    public function state(array $args): string
+    public function state(array $args, bool $lock = false): string
     {
-        return match (true) {
-            isset($args['type'], $args['id']) => $this->currentVersion($args['type'], (int) $args['id']),
-            isset($args['path']) => $this->fingerprint($this->db->fetchAssociative('SELECT * FROM tl_files WHERE path=?', [$args['path']]) ?: []),
-            isset($args['trash_id']) => $this->fingerprint($this->db->fetchAssociative('SELECT * FROM tl_undo WHERE id=?', [$args['trash_id']]) ?: []),
-            default => '',
+        [$table, $column, $value] = match (true) {
+            isset($args['type'], $args['id']) => [Schema::type($args['type'])['table'], 'id', $args['id']],
+            isset($args['path']) => ['tl_files', 'path', $args['path']],
+            isset($args['trash_id']) => ['tl_undo', 'id', $args['trash_id']],
+            default => [null, null, null],
         };
+
+        if (!$table) {
+            return '';
+        }
+
+        // Mit Sperre kann bis zum Ende der Transaktion niemand sonst den Eintrag ändern
+        $row = $this->db->fetchAssociative("SELECT * FROM $table WHERE $column=?".($lock ? ' FOR UPDATE' : ''), [$value]);
+
+        return $this->fingerprint($row ?: throw new ToolError('Den Eintrag „'.$value.'“ gibt es nicht.'));
     }
 
     /** Prüfsumme des Datensatzes. Verhindert, dass zwischenzeitliche Änderungen überschrieben werden. */
@@ -599,6 +615,28 @@ final class ContentService
     public function currentVersion(string $type, int $id): string
     {
         return $this->fingerprint($this->row($type, $id));
+    }
+
+    /** Eintrag so benennen, dass ein Mensch ihn wiederfindet. */
+    public function label(string $type, array $row): array
+    {
+        return ['type' => $type, 'id' => (int) $row['id'], 'titel' => $this->title($type, $row)] + ('content' === $type ? ['art' => $row['type']] : []) + ['ort' => $this->trail(Schema::type($type)['table'], $row)];
+    }
+
+    /** Wie label(), als eine Zeile und mit der Angabe, ob Besucher den Eintrag gerade sehen könnten. */
+    public function describeTarget(string $type, int $id): array
+    {
+        $def = Schema::type($type);
+        $row = $this->row($type, $id);
+        $label = $this->label($type, $row);
+
+        return ['eintrag' => \sprintf('%s „%s“ (%d)', $def['label'], $label['titel'], $id), 'ort' => $label['ort']] + ($def['live'] ? ['bisher_sichtbar' => $this->isLive($def, $row)] : []);
+    }
+
+    /** Nach dem Speichern noch einmal: Ein Besucher könnte den alten Stand während der Transaktion neu zwischengespeichert haben. */
+    public function clearCache(string $type, int $id): void
+    {
+        $this->inBackend($this->query($type, $id, 'edit'), [], fn () => $this->editor($type, $id)->invalidateCacheTags());
     }
 
     // ---------------------------------------------------------------- Intern

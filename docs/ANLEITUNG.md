@@ -8,6 +8,18 @@
 
 Zum Ausprobieren: „Zeig mir die Übersicht der Website.“
 
+## Mehrere Änderungen auf einmal
+„Ändere den Termin auf allen drei Seiten und zeig mir alles zusammen.“ Claude legt dann bis zu 25 Änderungen als eine Liste vor. Mit einem Ja werden alle ausgeführt. Scheitert eine, bleibt alles beim Alten. Ändert jemand vorher einen der Einträge, ist eine neue Vorschau nötig.
+
+Bündeln lassen sich Textänderungen, Veröffentlichen und Ausblenden, Verschieben und Bildtexte. Neues legt Claude vorher unsichtbar an. In langen Texten zeigt die Liste nur die geänderte Stelle; Weggelassenes ist gleich geblieben und mit „…“ markiert.
+
+## Website prüfen
+„Prüfe die Website“ oder „Prüfe die Seite Aktuelles mit allen Unterseiten“. Claude nennt dann:
+- **Fehler:** Links auf Seiten, Artikel, Nachrichten, Termine oder Dateien, die es nicht gibt oder die nicht veröffentlicht sind; fehlende Bilder; sichtbare Seiten ohne sichtbaren Artikel
+- **Hinweise:** Bilder ohne Alternativtext, Einträge mit abgelaufenem Anzeigezeitraum
+
+Geprüft wird nur, was Besucher sehen. Links auf andere Websites werden nur gezählt. Elemente anderer Erweiterungen, Module, Templates und Formulare werden nicht geprüft. Bei Adressen wie `/aktuelles/alter-beitrag` erkennt die Prüfung nur, ob es die Seite gibt, nicht den Beitrag. Weiterleitungen, die nur im Webserver eingetragen sind, kennt sie nicht.
+
 ## Einstellen
 Alles ist freiwillig. Die Einstellungen stehen in `config/config.yaml`. Nach einer Änderung den Cache leeren.
 

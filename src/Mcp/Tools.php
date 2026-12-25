@@ -12,12 +12,17 @@ use Symfony\Contracts\Translation\TranslatorInterface;
 /** Die Werkzeuge, die Claude sieht, und ihre Ausführung. */
 final class Tools
 {
+    /** Was sich zu einer gemeinsamen Freigabe bündeln lässt. Löschen, Wiederherstellen und Netzanfragen bleiben einzeln. */
+    private const BATCH = ['update_item', 'set_published', 'move_item', 'update_file_texts'];
+    private const MAX_CHANGES = 25;
+
     private const INSTRUCTIONS = <<<'TXT'
         Werkzeuge für die Website %s (Contao CMS). Antworte dem Nutzer in seiner Sprache.
         Aufbau: Seite > Artikel > Inhaltselemente. Nachrichten und Termine haben Teaser-Felder und eigene Inhaltselemente. Beginne mit site_overview oder search.
         Regeln:
         1. Neues ist immer unsichtbar. Sichtbar wird es nur mit set_published.
         2. Werkzeuge mit approval_code laufen zweistufig: Der erste Aufruf ohne Code ändert nichts und liefert die Vorschau (alt/neu) samt Code. Zeige dem Nutzer die Vorschau in lesbarer Form und warte auf sein ausdrückliches Ja. Erst dann denselben Aufruf mit approval_code wiederholen. Den Code nie ohne Ja verwenden.
+        Mehrere zusammengehörige Änderungen nicht einzeln vorlegen, sondern gemeinsam mit apply_changes. Nenne dem Nutzer dann jeden Punkt nummeriert mit alt/neu, nicht nur eine Zusammenfassung.
         3. Änderungen an veröffentlichten Inhalten sind sofort öffentlich.
         4. Vor größeren Änderungen create_backup aufrufen. Einzelne Änderungen lassen sich über list_versions/restore_version zurücknehmen, Gelöschtes über list_trash/undelete.
         5. Fotos vom Handy: create_upload_link gibt einen Link, über den der Nutzer Bilder selbst hochlädt.
@@ -29,6 +34,7 @@ final class Tools
         private readonly ContaoFramework $framework,
         private readonly ContentService $content,
         private readonly FileService $files,
+        private readonly SiteCheck $check,
         private readonly TokenStore $tokens,
         private readonly Config $config,
         #[Autowire(service: 'contao.doctrine.backup_manager')]
@@ -56,6 +62,15 @@ final class Tools
         $s = static fn (string $d) => ['type' => 'string', 'description' => $d];
         $i = static fn (string $d) => ['type' => 'integer', 'description' => $d];
 
+        $texts = ['type' => 'object', 'properties' => ['title' => $s('Titel'), 'alt' => $s('Alternativtext'), 'caption' => $s('Bildunterschrift'), 'link' => $s('Link'), 'license' => $s('Lizenz-URL')], 'additionalProperties' => false];
+        $live = ['type' => 'boolean', 'description' => 'true = sichtbar'];
+        $change = [
+            'action' => ['type' => 'string', 'enum' => self::BATCH, 'description' => 'Art der Änderung, wie das gleichnamige Werkzeug'],
+            'type' => $type, 'id' => $id, 'version' => $s('update_item: version aus get_item'), 'fields' => $fields, 'published' => $live,
+            'parent_id' => $parent, 'parent_type' => $parentType, 'after_id' => $after,
+            'path' => $s('update_file_texts: Pfad files/…'), 'language' => $s('update_file_texts: z. B. de'), 'texts' => $texts,
+        ];
+
         $tools = [
             ['site_overview', 'Startpunkte (Websites und Sprachen), Nachrichtenarchive, Kalender, Formulare und verfügbare Inhaltstypen mit IDs.', [], [], 'r'],
             ['search', 'Durchsucht Seiten, Artikel, Inhaltselemente, Nachrichten und Termine nach Wörtern (alle müssen vorkommen).', ['query' => $s('Suchwörter'), 'types' => ['type' => 'array', 'items' => $type, 'description' => 'Einschränkung auf Typen'], 'limit' => $i('Treffer je Typ, Standard 15')], ['query'], 'r'],
@@ -65,6 +80,7 @@ final class Tools
             ['list_versions', 'Versionsverlauf eines Eintrags.', ['type' => $type, 'id' => $id], ['type', 'id'], 'r'],
             ['list_trash', 'Zuletzt gelöschte Einträge.', [], [], 'r'],
             ['list_files', 'Listet Ordner und Dateien unter files/ oder sucht nach Dateinamen.', ['folder' => $s('z. B. files/bilder, Standard files'), 'search' => $s('Teil des Dateinamens'), 'limit' => $i('Standard 100')], [], 'r'],
+            ['check_site', 'Prüft, was Besucher sehen: kaputte interne Links, fehlende Bilder und Dateien, sichtbare Seiten ohne sichtbaren Artikel, Bilder ohne Alternativtext, abgelaufene Einträge. Ändert nichts und ruft keine fremden Adressen auf. Ohne page_id die ganze Website.', ['page_id' => $i('Nur diese Seite und ihre Unterseiten')], [], 'r'],
             ['create_item', 'Legt einen Eintrag unsichtbar an. Eine neue Seite bekommt automatisch einen Artikel. Pflichtfelder vorher mit describe_fields prüfen.', ['type' => $type, 'parent_id' => $parent, 'parent_type' => $parentType, 'after_id' => $after, 'fields' => $fields], ['type', 'fields'], 'c'],
             ['copy_item', 'Kopiert einen Eintrag samt Inhalten, die Kopie ist unsichtbar. Kopierte Artikel sind ebenfalls unveröffentlicht.', ['type' => $type, 'id' => $id, 'parent_id' => $parent, 'parent_type' => $parentType, 'after_id' => $after, 'with_subpages' => ['type' => 'boolean', 'description' => 'Bei Seiten: Unterseiten mitkopieren']], ['type', 'id', 'parent_id'], 'c'],
             ['preview_link', 'Erzeugt einen 24 Stunden gültigen Link, der eine Seite, Nachricht oder einen Termin auch unveröffentlicht zeigt.', ['type' => $type, 'id' => $id], ['type', 'id'], 'c'],
@@ -72,9 +88,10 @@ final class Tools
             ['import_file', 'Lädt ein Bild oder PDF von einer öffentlichen https-Adresse in einen Ordner. Nutzungsrechte vorher klären. Hochgeladene Dateien können über ihre Adresse sofort abrufbar sein. Zweistufig mit approval_code; vor der Freigabe wird die Adresse nicht aufgerufen.', ['url' => $s('https-Adresse'), 'folder' => $s('Zielordner'), 'name' => $s('Neuer Dateiname'), 'approval_code' => $code], ['url', 'folder'], 'w'],
             ['create_backup', 'Sichert die Datenbank der Website auf dem Server.', [], [], 'c'],
             ['update_item', 'Ändert Felder eines Eintrags. Zweistufig mit approval_code. version aus get_item mitgeben.', ['type' => $type, 'id' => $id, 'version' => $s('version aus get_item'), 'fields' => $fields, 'approval_code' => $code], ['type', 'id', 'version', 'fields'], 'w'],
-            ['set_published', 'Macht einen Eintrag öffentlich sichtbar oder unsichtbar. Zweistufig mit approval_code.', ['type' => $type, 'id' => $id, 'published' => ['type' => 'boolean', 'description' => 'true = sichtbar'], 'approval_code' => $code], ['type', 'id', 'published'], 'w'],
+            ['set_published', 'Macht einen Eintrag öffentlich sichtbar oder unsichtbar. Zweistufig mit approval_code.', ['type' => $type, 'id' => $id, 'published' => $live, 'approval_code' => $code], ['type', 'id', 'published'], 'w'],
             ['move_item', 'Verschiebt einen Eintrag oder ändert die Reihenfolge. Zweistufig mit approval_code.', ['type' => $type, 'id' => $id, 'parent_id' => $parent, 'parent_type' => $parentType, 'after_id' => $after, 'approval_code' => $code], ['type', 'id', 'parent_id'], 'w'],
-            ['update_file_texts', 'Setzt Titel, Alternativtext, Bildunterschrift, Link oder Lizenz einer Datei je Sprache. Zweistufig mit approval_code.', ['path' => $s('Pfad files/…'), 'language' => $s('z. B. de'), 'texts' => ['type' => 'object', 'properties' => ['title' => $s('Titel'), 'alt' => $s('Alternativtext'), 'caption' => $s('Bildunterschrift'), 'link' => $s('Link'), 'license' => $s('Lizenz-URL')], 'additionalProperties' => false], 'approval_code' => $code], ['path', 'language', 'texts'], 'w'],
+            ['update_file_texts', 'Setzt Titel, Alternativtext, Bildunterschrift, Link oder Lizenz einer Datei je Sprache. Zweistufig mit approval_code.', ['path' => $s('Pfad files/…'), 'language' => $s('z. B. de'), 'texts' => $texts, 'approval_code' => $code], ['path', 'language', 'texts'], 'w'],
+            ['apply_changes', 'Führt mehrere Änderungen mit einer einzigen Freigabe aus, ganz oder gar nicht, in der angegebenen Reihenfolge. Zweistufig mit approval_code. Je Änderung action und die Angaben des gleichnamigen Werkzeugs (update_item braucht version). Neues vorher mit create_item anlegen und hier nur veröffentlichen.', ['changes' => ['type' => 'array', 'description' => '1 bis '.self::MAX_CHANGES.' Änderungen', 'items' => ['type' => 'object', 'properties' => $change, 'required' => ['action'], 'additionalProperties' => false]], 'approval_code' => $code], ['changes'], 'w'],
             ['restore_version', 'Stellt eine frühere Fassung eines Eintrags wieder her. Zweistufig mit approval_code.', ['type' => $type, 'id' => $id, 'restore' => $i('Nummer aus list_versions'), 'approval_code' => $code], ['type', 'id', 'restore'], 'w'],
             ['undelete', 'Holt einen Eintrag aus dem Papierkorb zurück. Zweistufig mit approval_code.', ['trash_id' => $i('papierkorb_id aus list_trash'), 'approval_code' => $code], ['trash_id'], 'w'],
             ['delete_item', 'Löscht einen ausgeblendeten Eintrag samt Inhalten in den Papierkorb. Zweistufig mit approval_code.', ['type' => $type, 'id' => $id, 'approval_code' => $code], ['type', 'id'], 'd'],
@@ -112,6 +129,8 @@ final class Tools
 
         $this->validate($args, $definition['inputSchema']);
         $this->content->login((int) $auth['user'], (string) ($auth['data']['cred'] ?? ''));
+        // Eine Schreibweise je Datei, sonst griffen Standprüfung und Doppelprüfung ins Leere
+        isset($args['path']) && $args['path'] = $this->files->path($args['path']);
         $c = $this->content;
         $type = $args['type'] ?? '';
         $id = (int) ($args['id'] ?? 0);
@@ -128,16 +147,16 @@ final class Tools
             'list_versions' => ['versionen' => $c->versions($type, $id)],
             'list_trash' => ['papierkorb' => $c->trash()],
             'list_files' => ['dateien' => $this->files->list($args['folder'] ?? 'files', $args['search'] ?? null, $args['limit'] ?? 100)],
+            'check_site' => $this->check->run($args['page_id'] ?? null),
             'create_item' => ['angelegt' => $c->transact(true, static fn () => $c->create($type, $parent, $parentType, $after, $args['fields'])), 'hinweis' => 'Der Eintrag ist noch unsichtbar.'],
             'copy_item' => ['kopie' => $c->transact(true, static fn () => $c->copy($type, $id, $parent, $parentType, $after, $args['with_subpages'] ?? false)), 'hinweis' => 'Die Kopie ist noch unsichtbar.'],
             'preview_link' => $c->previewLink($type, $id),
             'create_upload_link' => $this->uploadLink($args['folder'], $auth),
             'import_file' => $this->approve($name, $args, $auth, fn () => $this->files->import($args['url'], $args['folder'], $args['name'] ?? null), fn () => $this->files->checkImport($args['url'], $args['folder'])),
             'create_backup' => $this->backup(),
-            'update_item' => $this->approve($name, $args, $auth, fn () => $this->checkVersion($type, $id, $args['version']) ?? $c->update($type, $id, $args['fields'])),
-            'set_published' => $this->approve($name, $args, $auth, static fn () => $c->publish($type, $id, $args['published'])),
-            'move_item' => $this->approve($name, $args, $auth, static fn () => $c->move($type, $id, (int) $parent, $parentType, $after)),
-            'update_file_texts' => $this->approve($name, $args, $auth, fn () => $this->files->updateMeta($args['path'], $args['language'], $args['texts'])),
+            'update_item' => $this->approve($name, $args, $auth, fn () => $this->checkVersion($type, $id, $args['version']) ?? $this->change($name, $args)),
+            'set_published', 'move_item', 'update_file_texts' => $this->approve($name, $args, $auth, fn () => $this->change($name, $args)),
+            'apply_changes' => $this->batch($name, $args, $auth),
             'restore_version' => $this->approve($name, $args, $auth, static fn () => $c->restoreVersion($type, $id, $args['restore'])),
             'undelete' => $this->approve($name, $args, $auth, static fn () => $c->undelete($args['trash_id'])),
             'delete_item' => $this->approve($name, $args, $auth, static fn () => $c->delete($type, $id)),
@@ -153,9 +172,14 @@ final class Tools
     {
         $given = $args['approval_code'] ?? null;
         unset($args['approval_code']);
-        $state = $this->content->state($args);
-        $payload = json_encode([$name, $args, $state, $auth['family']], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
-        $make = fn (int $expires) => $expires.'-'.substr($this->config->sign('approve', $expires.$payload), 0, 32);
+        $make = function (int $expires, bool $lock = false) use ($name, $args, $auth): string {
+            $state = isset($args['changes'])
+                ? array_map(fn ($n, $change) => $this->numbered($n, fn () => $this->content->state($change, $lock)), array_keys($args['changes']), $args['changes'])
+                : $this->content->state($args, $lock);
+            $payload = json_encode([$name, $args, $state, $auth['family']], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+
+            return $expires.'-'.substr($this->config->sign('approve', $expires.$payload), 0, 32);
+        };
 
         if (null === $given) {
             return [
@@ -166,13 +190,132 @@ final class Tools
             ];
         }
 
-        $expires = (int) $given;
+        return ['status' => 'Ausgeführt', 'ergebnis' => $this->content->transact(true, static function () use ($given, $make, $change): array {
+            $expires = (int) $given;
 
-        if ($expires < time() || !hash_equals($make($expires), $given)) {
-            throw new ToolError('Der Freigabecode passt nicht (Angaben oder Inhalt haben sich geändert) oder ist abgelaufen. Bitte eine neue Vorschau ohne approval_code abrufen.');
+            // Erst sperren, dann vergleichen: So kann zwischen Prüfung und Ausführung niemand etwas ändern
+            if ($expires < time() || !hash_equals($make($expires, true), $given)) {
+                throw new ToolError('Der Freigabecode passt nicht (Angaben oder Inhalt haben sich geändert) oder ist abgelaufen. Bitte eine neue Vorschau ohne approval_code abrufen.');
+            }
+
+            return $change();
+        })];
+    }
+
+    /** Die eigentliche Änderung, einzeln oder als Teil einer Sammelfreigabe. */
+    private function change(string $name, array $args): array
+    {
+        $c = $this->content;
+
+        return match ($name) {
+            'update_item' => $c->update($args['type'], $args['id'], $args['fields']),
+            'set_published' => $c->publish($args['type'], $args['id'], $args['published']),
+            'move_item' => $c->move($args['type'], $args['id'], $args['parent_id'], $args['parent_type'] ?? null, $args['after_id'] ?? null),
+            'update_file_texts' => $this->files->updateMeta($args['path'], $args['language'], $args['texts']),
+        };
+    }
+
+    private function batch(string $name, array $args, array $auth): array
+    {
+        $changes = $args['changes'];
+
+        if (!$changes || \count($changes) > self::MAX_CHANGES) {
+            throw new ToolError('Bitte 1 bis '.self::MAX_CHANGES.' Änderungen angeben.');
         }
 
-        return ['status' => 'Ausgeführt', 'ergebnis' => $this->content->transact(true, $change)];
+        foreach ($changes as $n => $change) {
+            isset($change['path']) && $changes[$n]['path'] = $this->numbered($n, fn () => $this->files->path($change['path']));
+        }
+
+        $args['changes'] = $changes;
+        $schemas = array_column($this->definitions(true), 'inputSchema', 'name');
+        $seen = [];
+
+        foreach ($changes as $n => $change) {
+            $this->numbered($n, function () use ($change, $schemas, &$seen): void {
+                $schema = $schemas[$change['action']];
+                $schema['properties'] = array_diff_key((array) $schema['properties'], ['approval_code' => 1]);
+                $this->validate(array_diff_key($change, ['action' => 1]), $schema);
+                $key = json_encode([$change['action'], $change['type'] ?? '', $change['id'] ?? 0, $change['path'] ?? '', $change['language'] ?? '']);
+
+                if (isset($seen[$key])) {
+                    throw new ToolError('Derselbe Eintrag kommt mehrfach vor. Bitte zu einer Änderung zusammenfassen.');
+                }
+
+                $seen[$key] = true;
+            });
+        }
+
+        $result = $this->approve($name, $args, $auth, function () use ($changes): array {
+            // Zuerst alle prüfen, denn eine frühere Änderung der Liste kann denselben Eintrag betreffen
+            foreach ($changes as $n => $change) {
+                isset($change['version']) && $this->numbered($n, fn () => $this->checkVersion($change['type'], $change['id'], $change['version']));
+            }
+
+            $done = [];
+
+            // Erst alle benennen, damit „bisher sichtbar“ den Stand vor der ganzen Liste zeigt
+            foreach ($changes as $n => $change) {
+                $done[$n] = ['nr' => $n + 1, 'action' => $change['action']] + $this->numbered($n, fn () => isset($change['path']) ? ['eintrag' => 'Datei '.$change['path']] : $this->content->describeTarget($change['type'], $change['id']));
+            }
+
+            foreach ($changes as $n => $change) {
+                $done[$n]['ergebnis'] = $this->numbered($n, fn () => $this->shorten($this->change($change['action'], $change)));
+            }
+
+            // Warnungen gelten für den Stand nach der ganzen Liste
+            foreach ($changes as $n => $change) {
+                if ('set_published' === $change['action']) {
+                    unset($done[$n]['ergebnis']['achtung']);
+                    $done[$n]['ergebnis'] += $this->content->publishWarning($change['type'], $change['id']);
+                }
+            }
+
+            return ['anzahl' => \count($done), 'aenderungen' => $done];
+        });
+
+        if (isset($args['approval_code'])) {
+            try {
+                foreach ($changes as $change) {
+                    isset($change['id']) && $this->content->clearCache($change['type'], $change['id']);
+                }
+            } catch (\Throwable) {
+                // Gespeichert ist schon alles, ein Fehler dürfte hier nicht wie ein Abbruch aussehen
+                $result['hinweis'] = 'Alles ist gespeichert, aber der Seitencache ließ sich nicht vollständig leeren. Besucher sehen eventuell noch kurz den alten Stand.';
+            }
+        }
+
+        return $result;
+    }
+
+    /** Fehlermeldungen einer Sammelfreigabe nennen die betroffene Änderung. */
+    private function numbered(int $n, \Closure $fn): mixed
+    {
+        try {
+            return $fn();
+        } catch (ToolError $e) {
+            throw new ToolError(\sprintf('Änderung %d: %s Es wurde nichts geändert.', $n + 1, $e->getMessage()), 0, $e);
+        }
+    }
+
+    /** Lässt bei langen Texten nur den gleichen Anfang und das gleiche Ende weg, damit die Liste lesbar bleibt. */
+    private function shorten(array $result): array
+    {
+        foreach ($result['aenderungen'] ?? [] as $field => ['alt' => $old, 'neu' => $new]) {
+            if (!\is_string($old) || !\is_string($new) || max(\strlen($old), \strlen($new)) < 400) {
+                continue;
+            }
+
+            $shorter = min(\strlen($old), \strlen($new));
+            $start = strspn($old ^ $new, "\0");
+            $end = min(strspn(strrev($old) ^ strrev($new), "\0"), $shorter - $start);
+            $start = max(0, $start - 80);
+            $end = max(0, $end - 80);
+            $cut = static fn (string $s): string => ($start ? '…' : '').mb_strcut($s, $start, \strlen($s) - $end - \strlen(mb_strcut($s, 0, $start)), 'UTF-8').($end ? '…' : '');
+            $result['aenderungen'][$field] = ['alt' => $cut($old), 'neu' => $cut($new)];
+        }
+
+        return $result;
     }
 
     private function checkVersion(string $type, int $id, string $version): null
@@ -236,12 +379,12 @@ final class Tools
             }
 
             if ('object' === $rule['type']) {
-                $this->validate($value, $rule, $key.'.');
+                $this->validate($value, $rule, $path.$key.'.');
             }
 
             if ('array' === $rule['type']) {
-                foreach ($value as $item) {
-                    $this->validate(['x' => $item], ['properties' => ['x' => $rule['items']]], $key.'.');
+                foreach ($value as $n => $item) {
+                    $this->validate([$n + 1 => $item], ['properties' => [$n + 1 => $rule['items']]], $path.$key.'.');
                 }
             }
         }

@@ -668,6 +668,261 @@ def test_uploads_in_root_are_hidden(mcp, site):
         sql(f"DELETE FROM tl_form_field WHERE id={f}; DELETE FROM tl_files WHERE path='files'")
 
 
+# ------------------------------------------------------------ Sammelfreigabe
+
+def new_page(mcp, site, title, text="<p>Text</p>", live=True):
+    """Seite mit einem Artikel und einem Textelement; liefert die drei IDs."""
+    p = mcp("create_item", type="page", parent_id=site, fields={"title": title, "type": "regular"})["angelegt"]
+    a = p["enthaelt"]["article"][0]["id"]
+    c = mcp("create_item", type="content", parent_id=a, parent_type="article", fields={"type": "text", "text": text})["angelegt"]["id"]
+    if live:
+        mcp.approve("apply_changes", changes=[dict(action="set_published", type=t, id=i, published=True) for t, i in (("content", c), ("article", a), ("page", p["id"]))])
+    return p["id"], a, c
+
+
+def picture(mcp):
+    return requests.post(mcp("create_upload_link", folder="files/bilder")["link"], files={"file": (secrets.token_hex(4) + ".jpg", jpeg())}).json()["path"]
+
+
+def edit(mcp, i, text, **kw):
+    return dict(action="update_item", type="content", id=i, version=mcp("get_item", type="content", id=i)["version"], fields={"text": text, **kw})
+
+
+def test_batch_applies_all_with_one_approval(mcp, site):
+    word = "stapel" + secrets.token_hex(4)
+    p, a, c = new_page(mcp, site, word, live=False)
+    c2 = mcp("create_item", type="content", parent_id=a, parent_type="article", fields={"type": "text", "text": "<p>Zwei</p>"})["angelegt"]["id"]
+    path = picture(mcp)
+    snap = lambda: sql(f"SELECT text,sorting,invisible,tstamp FROM tl_content WHERE pid={a} ORDER BY id; SELECT published FROM tl_page WHERE id={p}; SELECT HEX(meta) FROM tl_files WHERE path='{path}'; SELECT COUNT(*) FROM tl_version")
+    before = snap()
+    changes = [
+        edit(mcp, c, f"<p>{word}</p>"),
+        dict(action="move_item", type="content", id=c, parent_id=a, parent_type="article", after_id=c2),
+        dict(action="update_file_texts", path=path, language="de", texts={"alt": word}),
+        *(dict(action="set_published", type=t, id=i, published=True) for t, i in (("content", c), ("article", a), ("page", p))),
+    ]
+    prev = mcp("apply_changes", changes=changes)
+    assert prev["status"].startswith("VORSCHAU") and snap() == before
+    items = prev["vorschau"]["aenderungen"]
+    assert prev["vorschau"]["anzahl"] == 6 and [i["nr"] for i in items] == [1, 2, 3, 4, 5, 6]
+    assert items[0]["ergebnis"]["aenderungen"]["text"] == {"alt": "<p>Text</p>", "neu": f"<p>{word}</p>"}
+    assert str(c) in items[0]["eintrag"] and items[0]["bisher_sichtbar"] is False and word in items[5]["eintrag"]
+    done = mcp("apply_changes", changes=changes, approval_code=prev["approval_code"])
+    assert done["status"] == "Ausgeführt" and len(done["ergebnis"]["aenderungen"]) == 6
+    assert word in requests.get(mcp("get_item", type="page", id=p)["url"]).text
+    assert [e["id"] for e in mcp("list_items", type="content", parent_id=a, parent_type="article")["eintraege"]] == [c2, c]
+    assert mcp("list_versions", type="content", id=c)["versionen"][0]["von"] == "tester (Claude)"
+    mcp.fail("apply_changes", changes=changes, approval_code=prev["approval_code"])  # nicht zweimal
+
+
+def test_batch_all_or_nothing(mcp, site):
+    p, a, c = new_page(mcp, site, "Alles oder nichts", live=False)
+    bad = dict(action="update_item", type="page", id=p, version=mcp("get_item", type="page", id=p)["version"], fields={"title": ""})
+    before = sql(f"SELECT text,tstamp FROM tl_content WHERE id={c}")
+    t = mcp.fail("apply_changes", changes=[edit(mcp, c, "<p>Neu</p>"), bad])
+    assert "Änderung 2" in t and sql(f"SELECT text,tstamp FROM tl_content WHERE id={c}") == before
+
+
+def test_batch_code_bound_to_list_and_state(mcp, site):
+    p, a, c = new_page(mcp, site, "Bindung", live=False)
+    c2 = mcp("copy_item", type="content", id=c, parent_id=a, parent_type="article")["kopie"]["id"]
+    one, two = edit(mcp, c, "<p>1</p>"), dict(action="set_published", type="content", id=c2, published=True)
+    code = mcp("apply_changes", changes=[one, two])["approval_code"]
+    for other in ([one], [two, one], [one, {**two, "published": False}], [{**one, "fields": {"text": "<p>X</p>"}}, two]):
+        assert "Freigabecode" in mcp.fail("apply_changes", changes=other, approval_code=code)
+    # Auch eine Änderung an einem Eintrag ohne version macht die Freigabe ungültig
+    sql(f"UPDATE tl_content SET text='<p>fremd</p>' WHERE id={c2}")
+    assert "Freigabecode" in mcp.fail("apply_changes", changes=[one, two], approval_code=code)
+    assert sql(f"SELECT text FROM tl_content WHERE id={c}") == "<p>Text</p>"
+
+
+def test_batch_same_item_edit_and_publish(mcp, site):
+    p, a, c = new_page(mcp, site, "Reihenfolge", live=False)
+    e = edit(mcp, c, "<p>Neu</p>")
+    mcp.approve("apply_changes", changes=[dict(action="set_published", type="content", id=c, published=True), e])
+    assert sql(f"SELECT text, invisible FROM tl_content WHERE id={c}").split() == ["<p>Neu</p>", "0"]
+    assert "Änderung 1" in mcp.fail("apply_changes", changes=[e]) and "geändert" in mcp.fail("apply_changes", changes=[e])
+
+
+@pytest.mark.parametrize("changes,hint", [
+    ([], "1 bis 25"), ([dict(action="set_published", type="page", id=1, published=True)] * 26, "1 bis 25"),
+    ([dict(action="set_published", type="page", id=1, published=True)] * 2, "mehrfach"),
+    ([dict(action="delete_item", type="page", id=1)], "action"), ([dict(action="create_item", type="page", fields={})], "action"),
+    ([dict(action="import_file", url="https://x.example/a.jpg", folder="files/bilder")], "action"),
+    ([dict(action="set_published", type="page", id=1)], "published"), ([dict(action="update_item", type="page", id=1, fields={"title": "x"})], "version"),
+    ([dict(action="set_published", type="page", id=1, published=True, fields={"dns": "x"})], "fields"),
+    ([dict(action="set_published", type="page", id=1, published=True, approval_code="x")], "approval_code"),
+    ([dict(action="set_published", type="page", id=999999, published=True)], "Änderung 1"), (["x"], "changes"), ([dict(type="page", id=1)], "action"),
+])
+def test_batch_rejects(mcp, site, changes, hint):
+    assert hint in mcp.fail("apply_changes", changes=changes)
+
+
+def test_batch_keeps_field_rules(mcp, site):
+    v = mcp("get_item", type="page", id=site)["version"]
+    for bad in ({"dns": "evil.example"}, {"published": False}, {"chmod": ["u1"]}):
+        assert "Änderung 1" in mcp.fail("apply_changes", changes=[dict(action="update_item", type="page", id=site, version=v, fields=bad)])
+
+
+def test_batch_not_for_read_only(browser, site):
+    m = Mcp(connect(browser, "read")["access_token"])
+    names = [t["name"] for t in m.rpc("tools/list").json()["result"]["tools"]]
+    assert "apply_changes" not in names and "check_site" in names
+    m.fail("apply_changes", changes=[dict(action="set_published", type="page", id=site, published=False)])
+
+
+def test_batch_shortens_unchanged_text(mcp, site):
+    long = "<p>" + "Grüße äöü 😀 " * 200
+    p, a, c = new_page(mcp, site, "Lang", text=long + "alt" + " Ende" * 200 + "</p>", live=False)
+    new = sql(f"SELECT text FROM tl_content WHERE id={c}").replace("alt", "NEU")
+    prev, _ = mcp.approve("apply_changes", changes=[edit(mcp, c, new)])
+    d = prev["aenderungen"][0]["ergebnis"]["aenderungen"]["text"]
+    assert "alt" in d["alt"] and "NEU" in d["neu"] and d["neu"].startswith("…") and d["neu"].endswith("…") and len(d["neu"]) < 400 and "\ufffd" not in d["neu"]
+    assert sql(f"SELECT text FROM tl_content WHERE id={c}") == new
+
+
+def test_batch_25_items_in_time(mcp, site):
+    p, a, c = new_page(mcp, site, "Viele", live=False)
+    ids = [mcp("copy_item", type="content", id=c, parent_id=a, parent_type="article")["kopie"]["id"] for _ in range(25)]
+    t = time.time()
+    mcp.approve("apply_changes", changes=[edit(mcp, i, f"<p>{i}</p>") for i in ids])
+    print("Dauer für 25 Änderungen einschließlich Laden:", round(time.time() - t, 1), "s")
+    assert time.time() - t < 45 and sql(f"SELECT COUNT(*) FROM tl_content WHERE pid={a} AND text=CONCAT('<p>',id,'</p>')") == "25"
+
+
+def test_batch_two_languages_of_one_file(mcp, site):
+    path = picture(mcp)
+    texts = lambda lang, alt, p=path: dict(action="update_file_texts", path=p, language=lang, texts={"alt": alt})
+    mcp.approve("apply_changes", changes=[texts("de", "Chor"), texts("en", "Choir")])
+    f = next(d for d in mcp("list_files", folder="files/bilder", search=path.split("/")[-1])["dateien"])
+    assert f["bildtexte"] == {"de": {"alt": "Chor"}, "en": {"alt": "Choir"}}
+    # Andere Schreibweise desselben Pfads: gleiche Datei, gleicher Stand
+    assert "mehrfach" in mcp.fail("apply_changes", changes=[texts("de", "A"), texts("de", "B", "/files/theme/../bilder/" + path.split("/")[-1])])
+    a = dict(path="/" + path, language="de", texts={"alt": "Neu"})
+    code = mcp("update_file_texts", **a)["approval_code"]
+    mcp.approve("update_file_texts", path=path, language="de", texts={"alt": "Dazwischen"})
+    assert "Freigabecode" in mcp.fail("update_file_texts", **a, approval_code=code)
+
+
+def test_batch_reports_state_of_whole_list(mcp, site):
+    p, a, c = new_page(mcp, site, "Warnungen", live=False)
+    pub = lambda t, i, on=True: dict(action="set_published", type=t, id=i, published=on)
+    for order in ([pub("article", a), pub("page", p)], [pub("page", p), pub("article", a)]):
+        prev = mcp("apply_changes", changes=order)["vorschau"]["aenderungen"]
+        assert all("achtung" not in x["ergebnis"] for x in prev), prev
+    sql(f"UPDATE tl_article SET published=0 WHERE id={a}")
+    assert "achtung" in mcp("apply_changes", changes=[pub("page", p)])["vorschau"]["aenderungen"][0]["ergebnis"]
+    mcp.approve("set_published", type="content", id=c, published=True)
+    prev = mcp("apply_changes", changes=[pub("content", c, False), edit(mcp, c, "<p>Neu</p>")])["vorschau"]["aenderungen"]
+    assert [x["bisher_sichtbar"] for x in prev] == [True, True]
+
+
+def test_approval_waits_for_concurrent_save(mcp, site):
+    """Speichert gleichzeitig jemand im Backend, darf dessen Stand nicht überschrieben werden."""
+    p, a, c = new_page(mcp, site, "Gleichzeitig", live=False)
+    ch = [edit(mcp, c, "<p>Claude</p>")]
+    code = mcp("apply_changes", changes=ch)["approval_code"]
+    other = subprocess.Popen(["docker", "exec", "cmcp-db", "mariadb", "-uroot", "-ptest", "contao", "-e", f"BEGIN; UPDATE tl_content SET text='<p>Mensch</p>' WHERE id={c}; SELECT SLEEP(3); COMMIT"], stdout=subprocess.DEVNULL)
+    time.sleep(1.5)
+    assert "Freigabecode" in mcp.fail("apply_changes", changes=ch, approval_code=code)
+    other.wait()
+    assert sql(f"SELECT text FROM tl_content WHERE id={c}") == "<p>Mensch</p>"
+
+
+# ------------------------------------------------------------ Website-Prüfung
+
+def found(mcp, page, kind, group="fehler"):
+    return mcp("check_site", page_id=page)[group].get(kind, {"eintraege": []})["eintraege"]
+
+
+def test_check_links(mcp, site):
+    good, ga, _ = new_page(mcp, site, "Ziel gut")
+    hidden, ha, _ = new_page(mcp, site, "Ziel versteckt", live=False)
+    alias = sql(f"SELECT alias FROM tl_page WHERE id={good}")
+    path = picture(mcp)
+    uuid = sql(f"SELECT LOWER(CONCAT_WS('-',LEFT(HEX(uuid),8),SUBSTR(HEX(uuid),9,4),SUBSTR(HEX(uuid),13,4),SUBSTR(HEX(uuid),17,4),SUBSTR(HEX(uuid),21))) FROM tl_files WHERE path='{path}'")
+    ok = [f"{{{{link_url::{good}}}}}", f"{{{{link_url::{alias}|absolute}}}}", f"{{{{article_url::{ga}}}}}", f"{{{{file::{uuid}}}}}", path, "/" + path, "/" + alias, "/" + alias + "?a=1#b", B + "/" + alias,
+          "https://www.example.org/x", "mailto:a@example.org", "tel:123", "#oben", "/"]
+    bad = ["{{link_url::987654}}", "{{link_url::gibt-es-nicht}}", f"{{{{link_url::{hidden}}}}}", f"{{{{article_url::{ha}}}}}", "{{file::0f3c2b1a-5d4e-11ef-8a7b-0242ac120002}}", "files/bilder/fehlt.jpg", "/gibt-es-nicht", B + "/fehlt-auch", "files/../composer.json"]
+    p, _, c = new_page(mcp, site, "Linkseite", "".join(f'<p><a href="{u}">x</a></p>' for u in ok))
+    assert found(mcp, p, "links") == []
+    p, _, c = new_page(mcp, site, "Kaputte Links", "".join(f'<p><a href="{u}">x</a></p>' for u in bad))
+    hits = found(mcp, p, "links")
+    assert {h["id"] for h in hits} == {c} and len(hits) == len(bad), hits
+    assert all("Kaputte Links" in h["ort"] and h["link"] and h["problem"] for h in hits)
+    # Unveröffentlichtes wird nicht bemängelt
+    mcp.approve("set_published", type="content", id=c, published=False)
+    assert found(mcp, p, "links") == []
+
+
+def test_check_embedded_article_and_other_routes(mcp, site):
+    hidden, ha, hc = new_page(mcp, site, "Bausteine", '<p><a href="{{link_url::987654}}">x</a></p>', live=False)
+    mcp.approve("apply_changes", changes=[dict(action="set_published", type=t, id=i, published=True) for t, i in (("content", hc), ("article", ha))])
+    p, a, c = new_page(mcp, site, "Einbettung", '<p><a href="/sitemap.xml">a</a> <a href="/robots.txt">b</a> <a href="/files/theme/geheim.css">c</a></p>')
+    e = mcp("create_item", type="content", parent_id=a, parent_type="article", fields={"type": "article", "articleAlias": ha})["angelegt"]["id"]
+    mcp.approve("set_published", type="content", id=e, published=True)
+    assert [h["id"] for h in found(mcp, p, "links")] == [hc], "eingebundener Artikel erscheint und wird mitgeprüft"
+    assert mcp("check_site", page_id=p)["nicht_geprueft"]["nicht_zuordenbare_links"] == 1
+    mcp.approve("set_published", type="article", id=ha, published=False)
+    assert [h["id"] for h in found(mcp, p, "links")] == [e]
+
+
+def test_check_language_prefix(mcp, site):
+    p, _, c = new_page(mcp, site, "Praefix")
+    alias = sql(f"SELECT alias FROM tl_page WHERE id={p}")
+    q, _, _ = new_page(mcp, site, "Praefix Quelle", f'<p><a href="/{alias}">x</a> <a href="/de/{alias}">y</a> <a href="/de/fehlt">z</a></p>')
+    sql(f"UPDATE tl_page SET urlPrefix='de' WHERE id={site}")
+    try:
+        assert requests.get(f"{B}/{alias}", headers={"Accept-Language": "de"}).ok
+        assert [h["link"] for h in found(mcp, q, "links")] == ["/de/fehlt"]
+    finally:
+        sql(f"UPDATE tl_page SET urlPrefix='' WHERE id={site}")
+
+
+def test_check_pages_without_article(mcp, site):
+    p, a, _ = new_page(mcp, site, "Leere Seite")
+    assert found(mcp, p, "seiten_ohne_artikel") == []
+    mcp.approve("set_published", type="article", id=a, published=False)
+    assert [h["id"] for h in found(mcp, p, "seiten_ohne_artikel")] == [p]
+    mcp.approve("set_published", type="page", id=p, published=False)
+    assert found(mcp, p, "seiten_ohne_artikel") == []
+
+
+def test_check_images(mcp, site):
+    path = picture(mcp)
+    p, a, _ = new_page(mcp, site, "Bilder")
+    c = mcp("create_item", type="content", parent_id=a, parent_type="article", fields={"type": "image", "singleSRC": path})["angelegt"]["id"]
+    g = mcp("create_item", type="content", parent_id=a, parent_type="article", fields={"type": "gallery", "multiSRC": [path]})["angelegt"]["id"]
+    mcp.approve("apply_changes", changes=[dict(action="set_published", type="content", id=i, published=True) for i in (c, g)])
+    hits = found(mcp, p, "bilder_ohne_alternativtext", "hinweise")
+    assert sorted(h["id"] for h in hits) == [c, g] and hits[0]["dateien"] == [path] and found(mcp, p, "bilder") == []
+    mcp.approve("update_file_texts", path=path, language="de", texts={"alt": "Chor"})
+    assert found(mcp, p, "bilder_ohne_alternativtext", "hinweise") == []
+    subprocess.run(["docker", "exec", "-w", "/var/www/html", "cmcp-web", "rm", path], check=True)
+    assert sorted(h["id"] for h in found(mcp, p, "bilder")) == [c, g]
+    sql(f"DELETE FROM tl_files WHERE path='{path}'")
+    assert sorted(h["id"] for h in found(mcp, p, "bilder")) == [c, g]
+
+
+def test_check_expired_and_unchecked(mcp, site):
+    p, a, c = new_page(mcp, site, "Abgelaufen")
+    sql(f"UPDATE tl_content SET stop='1000' WHERE id={c}; INSERT INTO tl_content (pid,ptable,tstamp,type) VALUES ({a},'tl_article',1,'rsce_opensauce_boxes')")
+    assert [h["id"] for h in found(mcp, p, "abgelaufen", "hinweise")] == [c]
+    r = mcp("check_site", page_id=p)
+    assert r["nicht_geprueft"]["elemente"] == {"rsce_opensauce_boxes": 1} and r["geprueft"]["seiten"] == 1
+
+
+def test_check_whole_site_changes_nothing(mcp, site):
+    n = mcp("create_item", type="news", parent_id=1, fields={"headline": "Kaputte Nachricht", "teaser": '<p><a href="{{link_url::987654}}">x</a></p>'})["angelegt"]["id"]
+    mcp.approve("set_published", type="news", id=n, published=True)
+    dump = lambda: sql("CHECKSUM TABLE tl_page,tl_article,tl_content,tl_news,tl_calendar_events,tl_files,tl_version,tl_undo")
+    before = dump()
+    r = mcp("check_site")
+    assert dump() == before and any(h["type"] == "news" and h["id"] == n for h in r["fehler"]["links"]["eintraege"])
+    assert r["fehler"]["links"]["anzahl"] >= len(r["fehler"]["links"]["eintraege"])
+    mcp.fail("check_site", page_id=999999)
+
+
 # ------------------------------------------------------------ Bundle-Einstellungen
 
 def test_config_is_used(mcp, site):
