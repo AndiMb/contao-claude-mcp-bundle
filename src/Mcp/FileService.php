@@ -84,7 +84,8 @@ final class FileService
             throw new ToolError('Unbekannte Angabe: '.implode(', ', $unknown));
         }
 
-        $all = StringUtil::deserialize($model->meta, true);
+        // Frisch lesen: Contao hält Modelle im Speicher, eine zweite Sprache derselben Datei würde die erste sonst überschreiben
+        $all = StringUtil::deserialize($this->db->fetchOne('SELECT meta FROM tl_files WHERE id=?', [$model->id]), true);
         $before = array_filter((array) ($all[$language] ?? []));
         // Wie im Backend: einfacher Text wird kodiert, nur die Unterschrift darf einfaches HTML enthalten
         $clean = [];
@@ -232,7 +233,7 @@ final class FileService
         return $folder;
     }
 
-    private function path(string $path): string
+    public function path(string $path): string
     {
         $path = Path::canonicalize(trim($path, '/'));
 

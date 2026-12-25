@@ -10,6 +10,8 @@ Bearbeite deine Contao-Website im Gespräch mit Claude: in Claude Code, der Desk
 - Seiten, Artikel, Inhaltselemente, Formulare und Formularfelder, Module: anlegen und ändern
 - Nachrichten und Termine, wenn die jeweilige Contao-Erweiterung installiert ist
 - Seitenlayouts ändern, Bildtexte pflegen, Bilder und PDF übernehmen, Fotos per Upload-Link vom Handy schicken
+- Mehrere Änderungen auf einmal freigeben (Sammelfreigabe)
+- Website prüfen: kaputte interne Links, fehlende Bilder, leere Seiten, fehlende Alternativtexte, abgelaufene Einträge
 - Suchen, Vorschaulinks, Datenbanksicherung, frühere Fassungen, Papierkorb
 
 ## Was bewusst nicht geht
@@ -19,6 +21,7 @@ Benutzer, Mitglieder, Zugriffsschutz, Domains, Templates, freies HTML und PHP, S
 - Verbinden können sich nur Contao-Administratoren mit Zwei-Faktor-Anmeldung und nur die Claude-Apps und Claude Code.
 - Neues ist immer unsichtbar.
 - Ändern, Veröffentlichen, Verschieben, Löschen und das Laden fremder Dateien laufen in zwei Schritten: erst eine Vorschau (alt/neu), dann die Ausführung mit einem Code, der nur für genau diese Änderung gilt.
+- Eine Sammelfreigabe gilt für genau die gezeigte Liste und wird ganz oder gar nicht ausgeführt. Löschen, Wiederherstellen und das Laden fremder Dateien bleiben einzeln.
 - Jede Änderung ist eine Contao-Version, erkennbar an „(Claude)“ hinter dem Benutzernamen.
 - Not-Aus im Backend unter System > Claude-Zugang.
 
@@ -44,12 +47,13 @@ Danach weiter mit der [Anleitung](docs/ANLEITUNG.md): verbinden, einstellen, Feh
 ## Entwicklung
 ```
 bash tests/mcp-docker/start.sh full      # Wegwerf-Contao auf http://localhost:8099
+pip install -r tests/requirements.txt
 python -I -m pytest tests/test_mcp.py
 bash tests/mcp-docker/start.sh minimal   # ohne News, Kalender und fremde Erweiterungen
 python -m pytest tests/test_minimal.py
 bash scripts/build-zip.sh 0.1.0          # Paket für den Contao Manager
 ```
-Der Server nutzt interne Contao-Klassen (`DC_Table`), damit Prüfungen, Versionen und Callbacks wie im Backend laufen. Deshalb ist er auf Contao 5.7 begrenzt. Vor jeder Freigabe einer neuen Contao-Version die Tests ausführen.
+Der Server nutzt interne Contao-Klassen (`DC_Table`), damit Prüfungen, Versionen und Callbacks wie im Backend laufen. Deshalb ist er auf Contao 5.7 begrenzt. GitHub führt die Tests bei jeder Änderung und jeden Montag mit dem neuesten Contao 5.7 aus. Vor einem Contao-Update lohnt ein Blick auf das Ergebnis unter „Actions“. Nach 60 Tagen ohne Aktivität im Repository schaltet GitHub den Wochenlauf ab, dann dort wieder einschalten.
 
 ## Lizenz
 LGPL-3.0-or-later. Sicherheitslücken bitte wie in [SECURITY.md](SECURITY.md) beschrieben melden.

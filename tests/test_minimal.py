@@ -16,6 +16,10 @@ def test_core_only(browser):
     a = p["enthaelt"]["article"][0]["id"]
     c = m("create_item", type="content", parent_id=a, parent_type="article", fields={"type": "text", "text": "<p>Hallo</p>"})["angelegt"]
     m.approve("update_item", type="content", id=c["id"], version=c["version"], fields={"text": "<p>Neu</p>"})
+    m.approve("apply_changes", changes=[dict(action="set_published", type=t, id=i, published=True) for t, i in (("content", c["id"]), ("article", a), ("page", p["id"]))])
+    r = m("check_site")
+    assert r["fehler"] == {} and r["geprueft"] == {"artikel": 1, "seiten": 2, "inhaltselemente": 1}
+    m.approve("set_published", type="page", id=p["id"], published=False)
     assert m("search", query="Neu")["treffer"]
     m.fail("list_items", type="news", parent_id=1)
     assert m("get_item", type="page", id=p["id"])["veroeffentlicht"] is False
