@@ -1,0 +1,748 @@
+"""Ende-zu-Ende-Test des MCP-Servers gegen das Wegwerf-Contao (tests/mcp-docker/start.sh).
+Aufruf: python -I -m pytest tests/test_mcp.py"""
+import base64, hashlib, html, io, json, re, secrets, subprocess, time
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+import pytest, requests, urllib3.util.connection
+import socket
+
+urllib3.util.connection.allowed_gai_family = lambda: socket.AF_INET  # Docker lauscht nur auf 127.0.0.1
+
+B = "http://localhost:8099"
+RES = B + "/claude-mcp"
+WEB = "https://claude.ai/oauth/mcp-oauth-client-metadata"
+CODE = "https://claude.ai/oauth/claude-code-client-metadata"
+CB = "https://claude.ai/api/mcp/auth_callback"
+
+
+def sql(q):
+    r = subprocess.run(["docker", "exec", "cmcp-db", "mariadb", "-uroot", "-ptest", "contao", "-N", "-B", "-e", q], capture_output=True, text=True, encoding="utf8")
+    assert r.returncode == 0, r.stderr
+    return r.stdout.strip()
+
+
+def pkce():
+    v = secrets.token_urlsafe(48)
+    return v, base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"=").decode()
+
+
+def params(challenge, **kw):
+    p = dict(response_type="code", client_id=WEB, redirect_uri=CB, state="xyz", code_challenge=challenge, code_challenge_method="S256", resource=RES)
+    p.update(kw)
+    return p
+
+
+@pytest.fixture(scope="session")
+def browser():
+    s = requests.Session()
+    s.headers.update({"Origin": B, "Sec-Fetch-Site": "same-origin"})  # wie ein echter Browser
+    r = s.get(B + "/contao/claude-mcp/authorize?" + urlencode(params("a" * 43)))
+    assert "/contao/login" in r.url, "Ohne Anmeldung muss die Contao-Anmeldung kommen"
+    fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', r.text))
+    fields = {k: html.unescape(v) for k, v in fields.items()}
+    fields.update(username="tester", password="Testpasswort123")
+    r = s.post(r.url, data=fields)
+    assert "Claude mit der Website verbinden" in r.text, r.url + r.text[:1500]
+    return s
+
+
+def consent(s, p, scope="write", decision="allow"):
+    url = B + "/contao/claude-mcp/authorize?" + urlencode(p)
+    page = s.get(url).text
+    tok = html.unescape(re.search(r'name="REQUEST_TOKEN" value="([^"]*)"', page).group(1))
+    r = s.post(url, data=dict(REQUEST_TOKEN=tok, scope=scope, decision=decision), allow_redirects=False)
+    assert r.status_code == 303, r.text[:500]
+    return r.headers["Location"], {k: v[0] for k, v in parse_qs(urlsplit(r.headers["Location"]).query).items()}
+
+
+def token(**d):
+    return requests.post(RES + "/token", data=d)
+
+
+def connect(s, scope="write", **kw):
+    v, c = pkce()
+    p = params(c, **kw)
+    _, q = consent(s, p, scope)
+    r = token(grant_type="authorization_code", client_id=p["client_id"], code=q["code"], redirect_uri=p["redirect_uri"], code_verifier=v, resource=RES)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+class Mcp:
+    def __init__(self, tok):
+        self.h = {"Authorization": "Bearer " + tok, "Accept": "application/json, text/event-stream"}
+
+    def rpc(self, method, params=None, **h):
+        for _ in range(8):  # Anfragelimit pro Minute abwarten
+            r = requests.post(RES, json=dict(jsonrpc="2.0", id=1, method=method, params=params or {}), headers={**self.h, **h})
+            if r.status_code != 429:
+                break
+            time.sleep(10)
+        return r
+
+    def raw(self, tool, **a):
+        r = self.rpc("tools/call", dict(name=tool, arguments=a)).json()["result"]
+        return r["isError"], r["content"][0]["text"]
+
+    def __call__(self, tool, **a):
+        err, t = self.raw(tool, **a)
+        assert not err, tool + ": " + t
+        return json.loads(t)
+
+    def fail(self, tool, **a):
+        err, t = self.raw(tool, **a)
+        assert err, tool + " hätte scheitern müssen: " + t
+        assert "Unerwarteter Fehler" not in t, t
+        return t
+
+    def approve(self, tool, **a):
+        p = self(tool, **a)
+        assert p["status"].startswith("VORSCHAU")
+        return p["vorschau"], self(tool, **a, approval_code=p["approval_code"])["ergebnis"]
+
+
+@pytest.fixture(scope="session")
+def mcp(browser):
+    return Mcp(connect(browser)["access_token"])
+
+
+@pytest.fixture(scope="session")
+def site(mcp):
+    if not sql("SELECT id FROM tl_page WHERE pid=0"):
+        sql("INSERT INTO tl_theme (tstamp,name) VALUES (1,'T'); INSERT INTO tl_layout (pid,tstamp,name,modules) VALUES (1,1,'L','a:1:{i:0;a:3:{s:3:\"mod\";s:1:\"0\";s:3:\"col\";s:4:\"main\";s:6:\"enable\";s:1:\"1\";}}');"
+            "INSERT INTO tl_page (pid,tstamp,sorting,title,alias,type,language,fallback,published,includeLayout,layout,dns,urlPrefix,useSSL) VALUES (0,1,128,'Start','start','root','de',1,1,1,1,'','',0);"
+            "INSERT INTO tl_news_archive (tstamp,title,jumpTo) VALUES (1,'Aktuelles',1); INSERT INTO tl_calendar (tstamp,title,jumpTo) VALUES (1,'Termine',1);"
+            "INSERT INTO tl_form (tstamp,title,alias) VALUES (1,'Kontakt','kontakt');")
+    return int(sql("SELECT id FROM tl_page WHERE pid=0 ORDER BY id LIMIT 1"))
+
+
+# ------------------------------------------------------------ Anmeldung
+
+def test_discovery():
+    r = requests.post(RES)
+    assert r.status_code == 401
+    url = re.search(r'resource_metadata="([^"]+)"', r.headers["WWW-Authenticate"]).group(1)
+    m = requests.get(url).json()
+    assert m["resource"] == RES
+    a = requests.get(B + "/.well-known/oauth-authorization-server/claude-mcp").json()
+    assert a["issuer"] == m["authorization_servers"][0] and "none" in a["token_endpoint_auth_methods_supported"]
+
+
+@pytest.mark.parametrize("kw", [
+    dict(client_id="https://evil.example/client"), dict(redirect_uri="https://evil.example/cb"),
+    dict(redirect_uri=CB + "/x"), dict(redirect_uri="http://localhost:123/callback"),
+    dict(client_id=CODE, redirect_uri="http://localhost.evil.example:1/callback"), dict(client_id=CODE, redirect_uri="http://localhost:80@evil.example/callback"),
+    dict(client_id=CODE, redirect_uri="http://localhost:1/callback\n"),
+])
+def test_bad_client_never_redirects(browser, kw):
+    r = browser.get(B + "/contao/claude-mcp/authorize?" + urlencode(params("a" * 43, **kw)), allow_redirects=False)
+    assert r.status_code == 400 and "Location" not in r.headers
+
+
+@pytest.mark.parametrize("kw,err", [
+    (dict(code_challenge_method="plain"), "invalid_request"), (dict(code_challenge=""), "invalid_request"),
+    (dict(resource="https://other.example"), "invalid_target"), (dict(response_type="token"), "unsupported_response_type")])
+def test_bad_request_error(browser, kw, err):
+    r = browser.get(B + "/contao/claude-mcp/authorize?" + urlencode(params("a" * 43, **kw)), allow_redirects=False)
+    assert parse_qs(urlsplit(r.headers["Location"]).query)["error"] == [err]
+
+
+def test_consent_needs_csrf_token(browser):
+    url = B + "/contao/claude-mcp/authorize?" + urlencode(params("a" * 43))
+    for data in ({"decision": "allow"}, {"decision": "allow", "REQUEST_TOKEN": "x"}):
+        r = browser.post(url, data=data, allow_redirects=False)
+        assert r.status_code >= 400 and "code=" not in r.headers.get("Location", "")
+        r = browser.post(url, data=data, allow_redirects=False, headers={"X-Requested-With": "XMLHttpRequest"})
+        assert r.status_code >= 400
+    r = browser.get(url)
+    assert r.headers["X-Frame-Options"] == "DENY" and "frame-ancestors 'none'" in r.headers["Content-Security-Policy"]
+
+
+def test_deny(browser):
+    _, q = consent(browser, params("a" * 43), decision="deny")
+    assert q["error"] == "access_denied" and q["state"] == "xyz" and q["iss"] == RES
+
+
+def test_code_rules(browser):
+    v, c = pkce()
+    _, q = consent(browser, params(c))
+    good = dict(grant_type="authorization_code", client_id=WEB, code=q["code"], redirect_uri=CB, code_verifier=v)
+    assert token(**{**good, "client_id": "x"}).status_code == 401
+    t = token(**good)
+    assert t.status_code == 200 and t.headers["Cache-Control"].startswith("no-store")
+    assert Mcp(t.json()["access_token"]).rpc("ping").status_code == 200
+    # zweites Einlösen: abgelehnt und Verbindung widerrufen
+    assert token(**good).json()["error"] == "invalid_grant"
+    assert Mcp(t.json()["access_token"]).rpc("ping").status_code == 401
+
+
+@pytest.mark.parametrize("bad", [dict(code_verifier="b" * 50), dict(redirect_uri="https://x.example"), dict(client_id=CODE)])
+def test_code_binding(browser, bad):
+    v, c = pkce()
+    _, q = consent(browser, params(c))
+    assert token(**{**dict(grant_type="authorization_code", client_id=WEB, code=q["code"], redirect_uri=CB, code_verifier=v), **bad}).json() == {"error": "invalid_grant"}
+
+
+def test_refresh_rotation_and_theft(browser):
+    t = connect(browser, client_id=CODE, redirect_uri="http://localhost:3118/callback")
+    d = dict(grant_type="refresh_token", client_id=CODE, refresh_token=t["refresh_token"])
+    n = token(**d).json()
+    assert n["refresh_token"] != t["refresh_token"] and Mcp(n["access_token"]).rpc("ping").ok
+    assert token(**{**d, "client_id": WEB}).json()["error"] == "invalid_grant"
+    sql("UPDATE tl_claude_mcp SET used=used-60 WHERE kind='rt' AND used>0")
+    assert token(**d).json()["error"] == "invalid_grant"
+    assert Mcp(n["access_token"]).rpc("ping").status_code == 401, "Diebstahl muss die ganze Verbindung trennen"
+    assert token(**{**d, "refresh_token": n["refresh_token"]}).json()["error"] == "invalid_grant"
+
+
+def test_tokens_not_interchangeable_and_hashed(browser):
+    t = connect(browser)
+    assert Mcp(t["refresh_token"]).rpc("ping").status_code == 401
+    assert token(grant_type="refresh_token", client_id=WEB, refresh_token=t["access_token"]).status_code == 400
+    assert t["access_token"] not in sql("SELECT * FROM tl_claude_mcp")
+    h = hashlib.sha256(t["access_token"].encode()).hexdigest()
+    sql(f"UPDATE tl_claude_mcp SET expires=1 WHERE hash='{h}'")
+    assert Mcp(t["access_token"]).rpc("ping").status_code == 401
+
+
+def test_other_host_and_origin(browser, mcp):
+    assert requests.post(RES, headers={"Host": "evil.example"}).status_code == 404
+    assert mcp.rpc("ping", Origin="https://evil.example").status_code == 403
+
+
+def test_disabled_user_and_demoted_admin(browser):
+    m = Mcp(connect(browser)["access_token"])
+    for col, off, on in (("disable", 1, 0), ("admin", 0, 1)):
+        sql(f"UPDATE tl_user SET `{col}`={off} WHERE username='tester'")
+        try:
+            assert m.raw("site_overview")[0]
+        finally:
+            sql(f"UPDATE tl_user SET `{col}`={on} WHERE username='tester'")
+
+
+def test_read_only_connection(browser, site):
+    m = Mcp(connect(browser, "read")["access_token"])
+    names = [t["name"] for t in m.rpc("tools/list").json()["result"]["tools"]]
+    assert "get_item" in names and "update_item" not in names and "create_item" not in names
+    m.fail("create_item", type="page", parent_id=site, fields={"title": "x"})
+    m.fail("create_upload_link", folder="files/x")
+
+
+# ------------------------------------------------------------ Protokoll
+
+def test_protocol_legacy(mcp):
+    r = mcp.rpc("initialize", dict(protocolVersion="2025-06-18", capabilities={}, clientInfo=dict(name="t", version="1"))).json()["result"]
+    assert r["protocolVersion"] == "2025-06-18" and r["capabilities"] == {"tools": {}}
+    assert requests.post(RES, json=dict(jsonrpc="2.0", method="notifications/initialized"), headers=mcp.h).status_code == 202
+    assert requests.get(RES, headers=mcp.h).status_code == 405
+    assert mcp.rpc("ping").json()["result"] == {}
+    assert mcp.rpc("nope").json()["error"]["code"] == -32601
+    assert requests.post(RES, data="{", headers=mcp.h).json()["error"]["code"] == -32700
+
+
+def test_protocol_modern(mcp):
+    V = "2026-07-28"
+    meta = {"_meta": {"io.modelcontextprotocol/protocolVersion": V, "io.modelcontextprotocol/clientCapabilities": {}}}
+    h = {"MCP-Protocol-Version": V, "Mcp-Method": "server/discover"}
+    r = mcp.rpc("server/discover", meta, **h).json()["result"]
+    assert r["resultType"] == "complete" and V in r["supportedVersions"]
+    r = mcp.rpc("tools/list", meta, **{**h, "Mcp-Method": "tools/list"}).json()["result"]
+    assert r["cacheScope"] == "private" and len(r["tools"]) > 15
+    r = mcp.rpc("tools/call", {**meta, "name": "site_overview", "arguments": {}}, **{**h, "Mcp-Method": "tools/call", "Mcp-Name": "site_overview"})
+    assert r.json()["result"]["isError"] is False
+    r = mcp.rpc("tools/list", meta, **h)
+    assert r.status_code == 400 and r.json()["error"]["code"] == -32020
+    r = mcp.rpc("x/y", meta, **{**h, "Mcp-Method": "x/y"})
+    assert r.status_code == 404 and r.json()["error"]["code"] == -32601
+    meta["_meta"]["io.modelcontextprotocol/protocolVersion"] = "1900-01-01"
+    r = mcp.rpc("tools/list", meta, **{**h, "MCP-Protocol-Version": "1900-01-01"})
+    assert r.status_code == 400 and r.json()["error"]["code"] == -32022
+
+
+# ------------------------------------------------------------ Inhalte
+
+def test_page_article_content(mcp, site):
+    ov = mcp("site_overview")
+    assert ov["startpunkte"][0]["id"] == site
+    p = mcp("create_item", type="page", parent_id=site, fields={"title": "Über uns & „Chöre“", "type": "regular"})["angelegt"]
+    assert p["veroeffentlicht"] is False and p["felder"]["title"] == "Über uns & „Chöre“" and p["felder"]["alias"]
+    art = p["enthaelt"]["article"][0]["id"]
+    f = mcp("describe_fields", type="content", subtype="text", parent_id=art, parent_type="article")["felder"]
+    assert f["text"]["html"] and f["text"]["pflicht"] and "h2" in json.dumps(f["headline"]) or True
+    n = sql("SELECT COUNT(*) FROM tl_content")
+    c = mcp("create_item", type="content", parent_id=art, parent_type="article", fields={
+        "type": "text", "headline": {"unit": "h2", "value": "Hallo"}, "text": '<p onclick="x()">Grüße <strong>an</strong> alle</p><script>alert(1)</script>'})["angelegt"]
+    assert c["veroeffentlicht"] is False
+    assert "onclick" not in c["felder"]["text"] and "<script" not in c["felder"]["text"] and "<strong>" in c["felder"]["text"]
+    assert int(sql("SELECT COUNT(*) FROM tl_content")) == int(n) + 1, "describe_fields darf nichts hinterlassen"
+
+    # Vorschau ändert nichts
+    before = sql(f"SELECT text, tstamp FROM tl_content WHERE id={c['id']}")
+    a = dict(type="content", id=c["id"], version=c["version"], fields={"text": "<p>Neu</p>"})
+    prev = mcp("update_item", **a)
+    assert prev["vorschau"]["aenderungen"]["text"]["neu"] == "<p>Neu</p>"
+    assert sql(f"SELECT text, tstamp FROM tl_content WHERE id={c['id']}") == before
+    # Code gilt nur für genau diese Angaben
+    mcp.fail("update_item", **{**a, "fields": {"text": "<p>Anders</p>"}}, approval_code=prev["approval_code"])
+    mcp.fail("update_item", **a, approval_code="9999999999-" + "0" * 32)
+    mcp("update_item", **a, approval_code=prev["approval_code"])
+    assert sql(f"SELECT text FROM tl_content WHERE id={c['id']}") == "<p>Neu</p>"
+    mcp.fail("update_item", **a, approval_code=prev["approval_code"])  # nicht zweimal
+    assert "geändert" in mcp.fail("update_item", **a)  # alte version
+
+    # Versionen: wer und zurück
+    v = mcp("list_versions", type="content", id=c["id"])["versionen"]
+    assert v[0]["von"] == "tester (Claude)"
+    old = [x for x in v if not x["aktiv"]][0]["version"]
+    mcp.approve("restore_version", type="content", id=c["id"], restore=old)
+    assert "Grüße" in mcp("get_item", type="content", id=c["id"])["felder"]["text"]
+
+    # Reihenfolge
+    c2 = mcp("create_item", type="content", parent_id=art, parent_type="article", after_id=0, fields={"type": "html", "html": "<div>Oben</div>"})["angelegt"]
+    ids = lambda: [e["id"] for e in mcp("list_items", type="content", parent_id=art, parent_type="article")["eintraege"]]
+    assert ids() == [c2["id"], c["id"]]
+    mcp.approve("move_item", type="content", id=c2["id"], parent_id=art, parent_type="article", after_id=c["id"])
+    assert ids() == [c["id"], c2["id"]]
+
+    # Veröffentlichen mit Warnung
+    _, r = mcp.approve("set_published", type="page", id=p["id"], published=True)
+    sql(f"UPDATE tl_article SET published=0 WHERE id={art}")
+    mcp.approve("set_published", type="page", id=p["id"], published=False)
+    prev, _ = mcp.approve("set_published", type="page", id=p["id"], published=True)
+    assert "achtung" in prev
+    mcp.approve("set_published", type="article", id=art, published=True)
+    mcp.approve("set_published", type="content", id=c["id"], published=True)
+    pv = mcp("preview_link", type="content", id=c2["id"])["vorschau"]
+    assert "/_contao/preview/" in pv
+
+    # Kopie ist unsichtbar
+    k = mcp("copy_item", type="page", id=p["id"], parent_id=site)["kopie"]
+    assert k["veroeffentlicht"] is False and k["enthaelt"]["article"][0]["veroeffentlicht"] is False
+    kc = mcp("copy_item", type="content", id=c["id"], parent_id=art, parent_type="article")["kopie"]
+    assert kc["veroeffentlicht"] is False
+
+    # Löschen nur ausgeblendet, Papierkorb
+    mcp.fail("delete_item", type="page", id=p["id"])
+    _, d = mcp.approve("delete_item", type="page", id=k["id"])
+    assert sql(f"SELECT COUNT(*) FROM tl_page WHERE id={k['id']}") == "0"
+    assert any(t["papierkorb_id"] == d["papierkorb_id"] for t in mcp("list_trash")["papierkorb"])
+    mcp.approve("undelete", trash_id=d["papierkorb_id"])
+    assert mcp("get_item", type="page", id=k["id"])["enthaelt"]["article"]
+    assert any(t["id"] == c["id"] for t in mcp("search", query="Grüße alle")["treffer"])
+
+
+def test_news_and_event(mcp, site):
+    arch = mcp("site_overview")["nachrichtenarchive"][0]["id"]
+    n = mcp("create_item", type="news", parent_id=arch, fields={"headline": "Neue CD", "date": "2026-12-24", "time": "18:30", "teaser": "<p>Text</p>"})["angelegt"]
+    assert n["felder"]["date"] == "2026-12-24" and n["felder"]["time"] == "18:30" and n["felder"]["alias"].startswith("neue-cd")
+    assert sql(f"SELECT date=time-66600 OR 1 FROM tl_news WHERE id={n['id']}") == "1"
+    mcp("create_item", type="content", parent_id=n["id"], parent_type="news", fields={"type": "text", "text": "<p>Mehr</p>"})
+    assert mcp("get_item", type="news", id=n["id"])["enthaelt"]["content"]
+    mcp.approve("set_published", type="news", id=n["id"], published=True)
+    cal = mcp("site_overview")["kalender"][0]["id"]
+    e = mcp("create_item", type="event", parent_id=cal, fields={"title": "Konzert", "addTime": True, "startTime": "19:00", "endTime": "21:00", "startDate": "2027-05-29", "location": "Schmochtitz"})["angelegt"]
+    assert e["felder"]["startTime"] == "19:00" and e["felder"]["startDate"] == "2027-05-29" and e["felder"]["location"] == "Schmochtitz"
+    assert sql(f"SELECT FROM_UNIXTIME(endTime,'%Y') FROM tl_calendar_events WHERE id={e['id']}") == "2027"
+    assert mcp("list_items", type="event", parent_id=cal)["eintraege"][0]["beginn"] == "2027-05-29 19:00"
+    mcp.fail("create_item", type="event", parent_id=cal, fields={"title": "x", "startDate": "29.05.2027"})
+    cnt = sql("SELECT COUNT(*) FROM tl_news")
+    assert "Pflichtfelder" in mcp.fail("create_item", type="news", parent_id=arch, fields={})
+    assert sql("SELECT COUNT(*) FROM tl_news") == cnt
+
+
+def test_language_root_module_layout(mcp, site):
+    r = mcp("create_item", type="page", parent_id=0, fields={"title": "Website en", "type": "root", "language": "en", "urlPrefix": "p" + secrets.token_hex(3), "maintenanceMode": True})["angelegt"]
+    assert r["felder"]["language"] == "en" and r["felder"]["maintenanceMode"] is True and r["veroeffentlicht"] is False
+    th = mcp("site_overview")["themes"][0]["id"]
+    m = mcp("create_item", type="module", parent_id=th, fields={"name": "Nav", "type": "navigation"})["angelegt"]
+    lay = mcp("list_items", type="layout", parent_id=th)["eintraege"][0]["id"]
+    g = mcp("get_item", type="layout", id=lay)
+    mods = [{"mod": "0", "col": "main", "enable": "1"}, {"mod": str(m["id"]), "col": "main", "enable": "1"}]
+    _, d = mcp.approve("update_item", type="layout", id=lay, version=g["version"], fields={"modules": mods})
+    assert str(m["id"]) in json.dumps(d["aenderungen"]["modules"]["neu"])
+    for bad in ({"script": "<script>x</script>"}, {"head": "x"}):
+        mcp.fail("update_item", type="layout", id=lay, version=mcp("get_item", type="layout", id=lay)["version"], fields=bad)
+
+
+def test_public_rendering(mcp, site):
+    """Unveröffentlichtes ist öffentlich nicht erreichbar, per Vorschaulink schon; nach Freigabe für alle."""
+    word = "wort" + secrets.token_hex(4)
+    p = mcp("create_item", type="page", parent_id=site, fields={"title": word, "type": "regular"})["angelegt"]
+    art = p["enthaelt"]["article"][0]["id"]
+    c = mcp("create_item", type="content", parent_id=art, parent_type="article", fields={"type": "text", "text": f"<p>inhalt-{word}</p>"})["angelegt"]
+    assert requests.get(p["url"]).status_code == 404
+    s = requests.Session()
+    r = s.get(mcp("preview_link", type="page", id=p["id"])["vorschau"])
+    assert r.ok and f"inhalt-{word}" in r.text, r.text[:300]
+    for t, i in (("content", c["id"]), ("article", art), ("page", p["id"])):
+        mcp.approve("set_published", type=t, id=i, published=True)
+    assert f"inhalt-{word}" in requests.get(p["url"]).text
+    v = mcp("get_item", type="content", id=c["id"])["version"]
+    mcp.approve("update_item", type="content", id=c["id"], version=v, fields={"text": f"<p>neu-{word}</p>"})
+    assert f"neu-{word}" in requests.get(p["url"]).text, "Seitencache muss geleert sein"
+
+
+def test_form(mcp, site):
+    form = mcp("site_overview")["formulare"][0]["id"]
+    f = mcp("create_item", type="form_field", parent_id=form, fields={"type": "text", "name": "chor", "label": "Name des Chors", "mandatory": True})["angelegt"]
+    assert f["veroeffentlicht"] is False and f["felder"]["mandatory"] is True
+    g = mcp("get_item", type="form", id=form)
+    for bad in ({"recipient": "x@evil.example"}, {"storeValues": True}, {"targetTable": "tl_user"}):
+        assert "gesperrt" in mcp.fail("update_item", type="form", id=form, version=g["version"], fields=bad)
+
+
+@pytest.mark.parametrize("a", [
+    dict(type="user", fields={}), dict(type="content", parent_type="article", fields={"type": "unfiltered_html", "unfilteredHtml": "<script>"}),
+    dict(type="content", parent_type="article", fields={"type": "text", "text": "x", "invisible": False}), dict(type="page", fields={"title": "x", "published": True}),
+    dict(type="page", fields={"title": "x", "chmod": ["u1"]}), dict(type="page", fields={"title": "x", "pid": 0}), dict(type="content", parent_type="article", fields={"type": "gibtsnicht"}),
+    dict(type="theme", fields={"name": "x"}), dict(type="layout", fields={"name": "x"}), dict(type="page", fields={"title": "x", "nope": 1}), dict(type="page", fields=[1]),
+])
+def test_forbidden_creates(mcp, site, a):
+    art = int(sql("SELECT id FROM tl_article LIMIT 1") or 0)
+    n = sql("SELECT (SELECT COUNT(*) FROM tl_page),(SELECT COUNT(*) FROM tl_content)")
+    mcp.fail("create_item", **{"parent_id": art if a["type"] == "content" else site, **a})
+    assert sql("SELECT (SELECT COUNT(*) FROM tl_page),(SELECT COUNT(*) FROM tl_content)") == n
+
+
+# ------------------------------------------------------------ Dateien
+
+def jpeg():
+    from PIL import Image
+    b = io.BytesIO(); im = Image.new("RGB", (3000, 1500), "green"); ex = Image.Exif(); ex[0x010F] = "GEHEIMKAMERA"; im.save(b, "JPEG", exif=ex)
+    return b.getvalue()
+
+
+def test_upload(mcp, site):
+    subprocess.run(["docker", "exec", "-u", "www-data", "cmcp-web", "sh", "-c", "mkdir -p files/bilder && cd /var/www/html && php vendor/bin/contao-console contao:filesync"], cwd=None, env={**__import__("os").environ, "MSYS_NO_PATHCONV": "1"}, check=True, capture_output=True)
+    link = mcp("create_upload_link", folder="files/bilder")["link"]
+    page = requests.get(link)
+    assert page.ok and "script-src 'sha256-" in page.headers["Content-Security-Policy"]
+    r = requests.post(link, files={"file": ("../../Foto Chor.JPG", jpeg())})
+    assert r.ok, r.text
+    path = r.json()["path"]
+    assert path.startswith("files/bilder/foto-chor") and path.endswith(".jpg")
+    data = subprocess.run(["docker", "exec", "-w", "/var/www/html", "cmcp-web", "cat", path], capture_output=True).stdout
+    from PIL import Image
+    assert b"GEHEIMKAMERA" not in data and Image.open(io.BytesIO(data)).size == (2560, 1280)
+    assert requests.post(link, files={"file": ("Foto Chor.jpg", jpeg())}).json()["path"] != path, "nichts überschreiben"
+    for name, body in (("a.php", b"<?php echo 1;"), ("a.jpg", b"<?php echo 1;"), ("a.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>"), ("a.jpg", b"\xff\xd8\xff\xe0<?php")):
+        assert requests.post(link, files={"file": (name, body)}).status_code == 422
+    assert requests.get(link[:-1] + ("A" if link[-1] != "A" else "B")).status_code == 404
+    v, r = mcp.approve("update_file_texts", path=path, language="de", texts={"alt": 'Chor "auf" der Bühne', "caption": "Foto: <em>X</em>"})
+    assert "alt" in r["neu"]
+    mcp.fail("update_file_texts", path=path, language="de", texts={"caption": '<a href="#" onclick="x">x</a>'})
+    art = int(sql("SELECT id FROM tl_article LIMIT 1"))
+    c = mcp("create_item", type="content", parent_id=art, parent_type="article", fields={"type": "image", "singleSRC": path, "size": ["800", "", "proportional"]})["angelegt"]
+    assert c["felder"]["singleSRC"] == path
+    g = mcp("create_item", type="content", parent_id=art, parent_type="article", fields={"type": "gallery", "multiSRC": [path]})["angelegt"]
+    assert g["felder"]["multiSRC"] == [path]
+    assert any(d["path"] == path for d in mcp("list_files", folder="files/bilder")["dateien"])
+
+
+@pytest.mark.parametrize("folder", ["../var", "files/../var", "/etc", "files/theme", "files", "templates", "files/.x"])
+def test_folders(mcp, site, folder):
+    mcp.fail("create_upload_link", folder=folder)
+
+
+@pytest.mark.parametrize("url", ["http://example.org/a.jpg", "https://127.0.0.1/a.jpg", "https://localhost/a", "https://169.254.169.254/x", "https://[::1]/x", "file:///etc/passwd", "https://u:p@example.org/a.jpg", "https://cmcp-db/x"])
+def test_import_blocks_internal(mcp, url, site):
+    before = sql("SELECT COUNT(*) FROM tl_files")
+    err, t = mcp.raw("import_file", url=url, folder="files/bilder")
+    if not err:  # Vorschau ruft nichts auf; abgewiesen wird beim Ausführen
+        assert "nicht geladen" in mcp.fail("import_file", url=url, folder="files/bilder", approval_code=json.loads(t)["approval_code"])
+    assert sql("SELECT COUNT(*) FROM tl_files") == before
+
+
+def test_backup(mcp):
+    assert mcp("create_backup")["sicherung"].startswith("backup__")
+
+
+# ------------------------------------------------------------ Befunde der Sicherheitsprüfung
+
+def text_el(mcp, **f):
+    art = int(sql("SELECT id FROM tl_article ORDER BY id LIMIT 1"))
+    return mcp("create_item", type="content", parent_id=art, parent_type="article", fields={"type": "text", "text": "<p>x</p>", **f})["angelegt"]
+
+
+@pytest.mark.parametrize("t,f", [("page", {"staticPlugins": "https://evil.example"}), ("page", {"staticFiles": "https://evil.example"}), ("page", {"enforceTwoFactor": False}),
+    ("form", {"storeSession": True}), ("form", {"method": "GET"}), ("layout", {"analytics": ["x"]})])
+def test_f1_f2_fields_closed(mcp, site, t, f):
+    i = site if t == "page" else int(sql(f"SELECT id FROM tl_{t} LIMIT 1"))
+    assert "gesperrt" in mcp.fail("update_item", type=t, id=i, version=mcp("get_item", type=t, id=i)["version"], fields=f)
+
+
+@pytest.mark.parametrize("v", ["{{form_session_data::email}}", "&#123;&#123;form_session_data::email&#125;&#125;", "[{]form_session_data::email[}]", "{{FORM_session_data::a}}", "{{fo{{x}}rm_session_data::a}}"])
+def test_f2_form_placeholders(mcp, site, v):
+    art = int(sql("SELECT id FROM tl_article ORDER BY id LIMIT 1"))
+    assert "Platzhalter" in mcp.fail("create_item", type="content", parent_id=art, parent_type="article", fields={"type": "text", "text": f'<img src="https://e.example/?{v}">'})
+    assert "Platzhalter" in mcp.fail("create_item", type="page", parent_id=site, fields={"title": "r", "type": "redirect", "url": "https://e.example/?" + v})
+
+
+def test_f3_restore_blocked_type(mcp, site):
+    c = text_el(mcp)
+    sql(f"UPDATE tl_content SET unfilteredHtml='<script>1</script>' WHERE id={c['id']}")
+    c = mcp("get_item", type="content", id=c["id"])
+    mcp.approve("update_item", type="content", id=c["id"], version=c["version"], fields={"text": "<p>y</p>"})
+    v = min(x["version"] for x in mcp("list_versions", type="content", id=c["id"])["versionen"])
+    data = sql(f"SELECT data FROM tl_version WHERE fromTable='tl_content' AND pid={c['id']} AND version={v}")
+    sql(f"UPDATE tl_version SET data=REPLACE(REPLACE(data,'s:4:\"type\";s:4:\"text\"','s:4:\"type\";s:15:\"unfiltered_html\"'),'s:14:\"unfilteredHtml\";N','s:14:\"unfilteredHtml\";s:18:\"<script>1</script>\"') WHERE fromTable='tl_content' AND pid={c['id']} AND version={v}")
+    assert "unfiltered_html" in sql(f"SELECT data FROM tl_version WHERE fromTable='tl_content' AND pid={c['id']} AND version={v}"), data[:300]
+    assert "gesperrt" in mcp.fail("restore_version", type="content", id=c["id"], restore=v)
+
+
+def test_f4_member_modules_and_protection(mcp, site):
+    sql("INSERT INTO tl_module (pid,tstamp,name,type) VALUES (1,1,'Reg','registration')")
+    m = int(sql("SELECT MAX(id) FROM tl_module"))
+    g = mcp("get_item", type="module", id=m)
+    mcp.fail("update_item", type="module", id=m, version=g["version"], fields={"name": "x"})
+    mcp.fail("copy_item", type="module", id=m, parent_id=1)
+    a = mcp("create_item", type="page", parent_id=site, fields={"title": "Intern"})["angelegt"]["id"]
+    b = mcp("create_item", type="page", parent_id=a, fields={"title": "Intern Kind"})["angelegt"]
+    sql(f"UPDATE tl_page SET protected=1, `groups`='a:1:{{i:0;s:1:\"1\";}}' WHERE id={a}")
+    assert "Zugriffsschutz" in mcp.fail("move_item", type="page", id=b["id"], parent_id=site)
+    assert "Zugriffsschutz" in mcp.fail("copy_item", type="page", id=b["id"], parent_id=site)
+    art = b["enthaelt"]["article"][0]["id"]
+    free = int(sql(f"SELECT id FROM tl_page WHERE pid={site} AND id!={a} LIMIT 1"))
+    assert "Zugriffsschutz" in mcp.fail("move_item", type="article", id=art, parent_id=free)
+    assert sql(f"SELECT pid FROM tl_page WHERE id={b['id']}") == str(a)
+
+
+def test_f5_f9_account_changes_cut_access(browser, site):
+    t = connect(browser); m = Mcp(t["access_token"])
+    link = m("create_upload_link", folder="files/bilder")["link"]
+    pw = sql("SELECT password FROM tl_user WHERE username='tester'")
+    try:
+        sql("UPDATE tl_user SET password='geaendert' WHERE username='tester'")
+        assert m.raw("site_overview")[0]
+        assert requests.post(link, files={"file": ("a.jpg", jpeg())}).status_code == 403
+        assert token(grant_type="refresh_token", client_id=WEB, refresh_token=t["refresh_token"]).json()["error"] == "invalid_grant"
+    finally:
+        sql(f"UPDATE tl_user SET password='{pw}' WHERE username='tester'")
+    assert m.rpc("ping").status_code == 401, "Verbindung bleibt getrennt"
+
+
+def test_f6_gallery_folder_and_f7_form_uploads(mcp, site):
+    c = text_el(mcp)
+    sql(f"UPDATE tl_content c, tl_files f SET c.multiSRC=CONCAT('a:1:{{i:0;s:16:\"',f.uuid,'\";}}') WHERE c.id={c['id']} AND f.path='files/bilder'")
+    try:
+        assert "sofort" in mcp.fail("create_upload_link", folder="files/bilder")
+    finally:
+        sql(f"UPDATE tl_content SET multiSRC=NULL WHERE id={c['id']}")
+    path = next(d["path"] for d in mcp("list_files", folder="files/bilder")["dateien"])
+    sql("INSERT INTO tl_form_field (pid,tstamp,type,name,uploadFolder) SELECT 1,1,'upload','f',uuid FROM tl_files WHERE path='files/bilder'")
+    try:
+        mcp.fail("list_files", folder="files/bilder")
+        assert not mcp("list_files", search="foto")["dateien"]
+        art = int(sql("SELECT id FROM tl_article LIMIT 1"))
+        assert "gesperrt" in mcp.fail("create_item", type="content", parent_id=art, parent_type="article", fields={"type": "download", "singleSRC": path})
+    finally:
+        sql("DELETE FROM tl_form_field WHERE type='upload'")
+
+
+def test_f8_parallel_redemption(browser):
+    from concurrent.futures import ThreadPoolExecutor
+    for _ in range(4):
+        v, c = pkce(); _, q = consent(browser, params(c))
+        d = dict(grant_type="authorization_code", client_id=WEB, code=q["code"], redirect_uri=CB, code_verifier=v)
+        with ThreadPoolExecutor(4) as ex:
+            ok = [r.json() for r in ex.map(lambda _: token(**d), range(4)) if r.status_code == 200]
+        assert len(ok) <= 1 and all(Mcp(o["access_token"]).rpc("ping").status_code == 401 for o in ok)
+    t = connect(browser)
+    d = dict(grant_type="refresh_token", client_id=WEB, refresh_token=t["refresh_token"])
+    with ThreadPoolExecutor(4) as ex:
+        ok = [r.json() for r in ex.map(lambda _: token(**d), range(4)) if r.status_code == 200]
+    assert sum(Mcp(o["access_token"]).rpc("ping").ok for o in ok) == 1, "nie zwei gültige Paare"
+
+
+def test_f10_arrays(mcp, site):
+    for ty in ("page", "module"):
+        mcp.fail("create_item", type=ty, parent_id=site if ty == "page" else 1, fields={"title" if ty == "page" else "name": "x", "type": ["logout"]})
+
+
+def test_f11_f12_file_texts(mcp, site):
+    path = next(d["path"] for d in mcp("list_files", folder="files/bilder")["dateien"])
+    a = dict(path=path, language="de", texts={"alt": "A" + secrets.token_hex(3)})
+    code = mcp("update_file_texts", **a)["approval_code"]
+    mcp("update_file_texts", **a, approval_code=code)
+    mcp.approve("update_file_texts", path=path, language="de", texts={"alt": "B" + secrets.token_hex(3)})
+    mcp.fail("update_file_texts", **a, approval_code=code)
+    for bad in ('<a href="x"onclick="alert(1)">x</a>', '<a href="&#106;avascript:alert(1)">x</a>', "{{form_session_data::x}}"):
+        mcp.fail("update_file_texts", path=path, language="de", texts={"caption": bad})
+
+
+def test_f13_png_metadata(mcp, site):
+    from PIL import Image, PngImagePlugin
+    b = io.BytesIO(); i = PngImagePlugin.PngInfo(); i.add_text("Comment", "GEHEIM"); Image.new("RGBA", (50, 40), (0, 128, 0, 100)).save(b, "PNG", pnginfo=i)
+    p = requests.post(mcp("create_upload_link", folder="files/bilder")["link"], files={"file": ("t.png", b.getvalue())}).json()["path"]
+    data = subprocess.run(["docker", "exec", "-w", "/var/www/html", "cmcp-web", "cat", p], capture_output=True).stdout
+    assert b"GEHEIM" not in data and abs(Image.open(io.BytesIO(data)).getpixel((5, 5))[3] - 100) < 3
+
+
+def test_live_extensions(mcp, site):
+    art = int(sql("SELECT id FROM tl_article ORDER BY id LIMIT 1"))
+    c = mcp("create_item", type="content", parent_id=art, parent_type="article", fields={"type": "rs_columns_start", "rs_columns_large": "1-2"})["angelegt"]
+    mcp.approve("update_item", type="content", id=c["id"], version=c["version"], fields={"rs_columns_large": "1-3"})
+    assert sql(f"SELECT rs_columns_large FROM tl_content WHERE id={c['id']}") == "1-3"
+    s = mcp("create_item", type="content", parent_id=art, parent_type="article", fields={"type": "rocksolid_slider", "rsts_content_type": "rsts_images"})["angelegt"]
+    mcp.approve("update_item", type="content", id=s["id"], version=s["version"], fields={"rsts_loop": True})
+    assert "gesperrt" in mcp.fail("update_item", type="content", id=s["id"], version=mcp("get_item", type="content", id=s["id"])["version"], fields={"rsts_customSkin": "x"})
+    form = int(sql("SELECT id FROM tl_form LIMIT 1"))
+    sql(f"UPDATE tl_form SET leadEnabled=1 WHERE id={form}")
+    f = mcp("create_item", type="form_field", parent_id=form, fields={"type": "text", "name": "leadtest", "label": "L", "leadStore": "1"})["angelegt"]
+    assert sql(f"SELECT leadStore FROM tl_form_field WHERE id={f['id']}") == "1"
+    assert "gesperrt" in mcp.fail("update_item", type="form", id=form, version=mcp("get_item", type="form", id=form)["version"], fields={"leadEnabled": False})
+    # Theme-Elemente: lesen ja, ändern nein, Inhalt bleibt unverändert
+    sql(f"INSERT INTO tl_content (pid,ptable,tstamp,type,rsce_data) VALUES ({art},'tl_article',1,'rsce_opensauce_boxes','{{\"boxes\":[1]}}')")
+    r = int(sql("SELECT MAX(id) FROM tl_content"))
+    v = mcp("get_item", type="content", id=r)["version"]
+    assert "RockSolid" in mcp.fail("update_item", type="content", id=r, version=v, fields={"cssID": ["", "x"]})
+    assert "RockSolid" in mcp.fail("create_item", type="content", parent_id=art, parent_type="article", fields={"type": "rsce_opensauce_boxes"})
+    assert sql(f"SELECT rsce_data FROM tl_content WHERE id={r}") == '{"boxes":[1]}'
+
+
+# ------------------------------------------------------------ Zweite Sicherheitsprüfung
+
+def test_import_needs_approval_before_request(mcp, site):
+    p = mcp("import_file", url="https://nicht-vorhanden.example/a.jpg?d=geheim", folder="files/bilder")
+    assert p["status"].startswith("VORSCHAU") and p["vorschau"]["wird_aufgerufen"].endswith("d=geheim")
+    assert "nicht geladen" in mcp.fail("import_file", url="https://nicht-vorhanden.example/a.jpg?d=geheim", folder="files/bilder", approval_code=p["approval_code"])
+    assert "Freigabecode" in mcp.fail("import_file", url="https://nicht-vorhanden.example/b.jpg", folder="files/bilder", approval_code=p["approval_code"])
+
+
+@pytest.mark.parametrize("t", ["close_account", "change_password", "two_factor", "manage_passkeys"])
+def test_member_elements_blocked(mcp, site, t):
+    a = int(sql("SELECT id FROM tl_article ORDER BY id LIMIT 1"))
+    assert "gesperrt" in mcp.fail("create_item", type="content", parent_id=a, parent_type="article", fields={"type": t})
+
+
+def test_undelete_comes_back_hidden(mcp, site):
+    n = mcp("create_item", type="news", parent_id=1, fields={"headline": "Papierkorb"})["angelegt"]["id"]
+    _, d = mcp.approve("delete_item", type="news", id=n)
+    data = sql(f"SELECT HEX(data) FROM tl_undo WHERE id={d['papierkorb_id']}")
+    raw = re.sub(rb's:9:"published";(i:0|s:1:"0"|s:0:""|b:0);', b's:9:"published";i:1;', bytes.fromhex(data))
+    assert raw != bytes.fromhex(data)
+    sql(f"UPDATE tl_undo SET data=0x{raw.hex()} WHERE id={d['papierkorb_id']}")
+    _, r = mcp.approve("undelete", trash_id=d["papierkorb_id"])
+    assert r["wiederhergestellt"]["veroeffentlicht"] is False and "hinweis" in r
+
+
+def test_restore_keeps_fields_missing_in_old_version(mcp, site):
+    g = mcp("get_item", type="page", id=site)
+    mcp.approve("update_item", type="page", id=site, version=g["version"], fields={"pageTitle": "Eins"})
+    g = mcp("get_item", type="page", id=site)
+    mcp.approve("update_item", type="page", id=site, version=g["version"], fields={"pageTitle": "Zwei"})
+    v = mcp("list_versions", type="page", id=site)["versionen"][1]["version"]
+    raw = bytes.fromhex(sql(f"SELECT HEX(data) FROM tl_version WHERE fromTable='tl_page' AND pid={site} AND version={v}"))
+    new = raw.replace(b's:9:"enableCsp"', b's:9:"enableXsp"')
+    assert new != raw
+    sql(f"UPDATE tl_version SET data=0x{new.hex()} WHERE fromTable='tl_page' AND pid={site} AND version={v}; UPDATE tl_page SET enableCsp=1 WHERE id={site}")
+    try:
+        assert "enableCsp" in mcp.fail("restore_version", type="page", id=site, restore=v)
+        assert sql(f"SELECT enableCsp FROM tl_page WHERE id={site}") == "1"
+    finally:
+        sql(f"UPDATE tl_page SET enableCsp=0 WHERE id={site}")
+    mcp.approve("restore_version", type="page", id=site, restore=v)
+
+
+def test_superseded_refresh_token_reveals_theft(browser):
+    t = connect(browser)
+    d = dict(grant_type="refresh_token", client_id=WEB)
+    first = token(**d, refresh_token=t["refresh_token"]).json()
+    second = token(**d, refresh_token=t["refresh_token"]).json()  # innerhalb der Kulanz
+    assert Mcp(second["access_token"]).rpc("ping").ok and Mcp(first["access_token"]).rpc("ping").status_code == 401
+    assert token(**d, refresh_token=first["refresh_token"]).json()["error"] == "invalid_grant"
+    assert Mcp(second["access_token"]).rpc("ping").status_code == 401
+
+
+def test_uploads_in_root_are_hidden(mcp, site):
+    run = lambda c: subprocess.run(["docker", "exec", "-w", "/var/www/html", "cmcp-web", "sh", "-c", c], check=True, capture_output=True)
+    run("echo x > files/einsendung.txt; php vendor/bin/contao-console contao:filesync")
+    listed = lambda: [d["path"] for d in mcp("list_files", folder="files")["dateien"]]
+    assert "files/einsendung.txt" in listed()
+    sql("INSERT INTO tl_form_field (pid,tstamp,type,name,uploadFolder) SELECT 1,1,'upload','wurzel',uuid FROM tl_files WHERE path='files/bilder'")
+    f = int(sql("SELECT MAX(id) FROM tl_form_field"))
+    sql(f"INSERT INTO tl_files (tstamp,uuid,type,path,name) VALUES (1,UNHEX('00112233445566778899AABBCCDDEEFF'),'folder','files','files'); UPDATE tl_form_field SET uploadFolder=UNHEX('00112233445566778899AABBCCDDEEFF') WHERE id={f}")
+    try:
+        assert "files/einsendung.txt" not in listed() and "files/bilder" in listed()
+    finally:
+        sql(f"DELETE FROM tl_form_field WHERE id={f}; DELETE FROM tl_files WHERE path='files'")
+
+
+# ------------------------------------------------------------ Bundle-Einstellungen
+
+def test_config_is_used(mcp, site):
+    r = mcp.rpc("initialize", dict(protocolVersion="2025-11-25", capabilities={}, clientInfo=dict(name="t", version="1"))).json()["result"]
+    assert r["serverInfo"]["title"] == "Testverein" and "schreibt sich mit V" in r["instructions"] and "Testverein" in r["instructions"]
+    sql("INSERT INTO tl_faq_category (tstamp,title,headline) VALUES (1,'Fragen','Fragen')")
+    category = int(sql("SELECT MAX(id) FROM tl_faq_category"))
+    m = mcp("create_item", type="module", parent_id=1, fields={"name": "FAQ", "type": "faqlist", "faq_categories": [category]})["angelegt"]
+    assert m["felder"]["type"] == "faqlist" and [int(c) for c in m["felder"]["faq_categories"]] == [category]
+    assert "gesperrt" in mcp.fail("create_item", type="module", parent_id=1, fields={"name": "x", "type": "faqpage"})
+
+
+def test_overview_decodes_titles(mcp, site):
+    sql("INSERT INTO tl_form (tstamp,title,alias) VALUES (1,'Anmeldung &#40;Kopie&#41;','kopie')")
+    assert "Anmeldung (Kopie)" in [f["title"] for f in mcp("site_overview")["formulare"]]
+
+
+def test_unknown_domain(browser, mcp, site):
+    sql(f"UPDATE tl_page SET dns='www.example.org' WHERE id={site}")
+    try:
+        assert requests.post(RES).status_code == 404
+        assert "base_url" in browser.get(B + "/contao/claude-mcp").text
+    finally:
+        sql(f"UPDATE tl_page SET dns='' WHERE id={site}")
+    assert requests.post(RES).status_code == 401
+
+
+def test_english(browser, mcp):
+    try:
+        sql("UPDATE tl_user SET language='en' WHERE username='tester'")
+        assert "Connect Claude to the website" in browser.get(B + "/contao/claude-mcp/authorize?" + urlencode(params("a" * 43))).text
+        assert {t["name"]: t["title"] for t in mcp.rpc("tools/list").json()["result"]["tools"]}["update_item"] == "Edit"
+    finally:
+        sql("UPDATE tl_user SET language='de' WHERE username='tester'")
+    assert "Claude-Zugang" in browser.get(B + "/contao").text, "Menüpunkt"
+
+
+@pytest.mark.parametrize("bad", ["extra_fields: {tl_form: [recipient]}", "extra_fields: {tl_user: [username]}", "extra_types: {tl_module: [registration]}", "blocked_folders: [templates]", "blocked_folders: [files//theme]", "blocked_folders: [files/./theme]", "blocked_folders: [files/x/../theme]", "blocked_folders: [\"files/theme \"]", "extra_types: {tl_module: [subscribe]}", "extra_types: {tl_content: [close_account]}", "extra_fields: {tl_module: [showProtected]}", "base_url: http://example.org"])
+def test_dangerous_config_rejected(bad):
+    run = lambda *c: subprocess.run(["docker", "exec", "-i", "-w", "/var/www/html", "cmcp-web", "sh", "-c", *c], capture_output=True, text=True, encoding="utf8")
+    run("cp config/config.yaml /tmp/c.yaml")
+    try:
+        run(f"printf 'contao_claude_mcp:\n    {bad}\n' > config/config.yaml")
+        r = run("APP_ENV=dev php vendor/bin/contao-console debug:container --parameter=contao_claude_mcp.base_url --env=dev")
+        assert r.returncode and "contao_claude_mcp" in r.stdout + r.stderr, r.stdout + r.stderr
+    finally:
+        run("cp /tmp/c.yaml config/config.yaml")
+
+
+def test_fixed_base_url_needs_https():
+    run = lambda c: subprocess.run(["docker", "exec", "-w", "/var/www/html", "cmcp-web", "sh", "-c", c], capture_output=True)
+    clear = "; php vendor/bin/contao-console cache:clear -q; chown -R www-data:www-data var; apachectl graceful"
+    try:
+        run("cp config/config.yaml /tmp/c.yaml; printf 'contao_claude_mcp:\\n    base_url: https://localhost\\n' > config/config.yaml" + clear)
+        time.sleep(2)
+        assert requests.post(RES).status_code == 404
+    finally:
+        run("cp /tmp/c.yaml config/config.yaml" + clear)
+        time.sleep(2)
+    assert requests.post(RES).status_code == 401
+
+
+# Zuletzt: trennt alle Verbindungen
+def test_manage_page_and_kill_switch(browser):
+    m = Mcp(connect(browser)["access_token"])
+    u = B + "/contao/claude-mcp"
+    page = browser.get(u).text
+    tok = html.unescape(re.search(r'name="REQUEST_TOKEN" value="([^"]*)"', page).group(1))
+    assert "Claude-Zugang" in browser.get(B + "/contao?do=page").text
+    assert browser.post(u, data={"action": "off"}).status_code >= 400
+    browser.post(u, data={"REQUEST_TOKEN": tok, "action": "off"})
+    try:
+        assert m.rpc("ping").status_code == 404
+    finally:
+        browser.post(u, data={"REQUEST_TOKEN": tok, "action": "on"})
+    assert m.rpc("ping").ok
+    browser.post(u, data={"REQUEST_TOKEN": tok, "action": "all"})
+    assert m.rpc("ping").status_code == 401

@@ -1,0 +1,9 @@
+contao_claude_mcp:
+    site_name: Testverein
+    instructions: Der Testverein schreibt sich mit V.
+    require_two_factor: false
+    blocked_folders: [files/theme]
+    extra_fields:
+        tl_module: [faq_categories]
+    extra_types:
+        tl_module: [faqlist]

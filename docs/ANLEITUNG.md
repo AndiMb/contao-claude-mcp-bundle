@@ -1,0 +1,62 @@
+# Anleitung
+
+## Verbinden
+1. **Zwei-Faktor-Anmeldung einschalten:** im Backend im Benutzermenü unter „Sicherheit“. Ohne sie verweigert der Server die Verbindung.
+2. **Adresse nachsehen:** Backend, System, „Claude-Zugang“. Sie lautet `https://deine-domain/claude-mcp`.
+3. **Claude-Apps:** auf claude.ai unter Einstellungen > Connectors „Add custom connector“ wählen, Adresse eintragen, „Connect“, bei Contao anmelden und zustimmen. Client-ID und Secret bleiben leer. Der Connector gilt danach auch in der Desktop- und Handy-App.
+4. **Claude Code:** `claude mcp add --transport http contao https://deine-domain/claude-mcp`, dann `/mcp` öffnen und anmelden.
+
+Zum Ausprobieren: „Zeig mir die Übersicht der Website.“
+
+## Einstellen
+Alles ist freiwillig. Die Einstellungen stehen in `config/config.yaml`. Nach einer Änderung den Cache leeren.
+
+```yaml
+contao_claude_mcp:
+    # Feste Adresse. Nötig, wenn nur eine von mehreren Domains gelten soll.
+    # Ohne Angabe gelten alle Domains, die in einem Startpunkt eingetragen sind. Ist dort keine
+    # eingetragen, gilt jede Domain, über die der Webserver die Website ausliefert.
+    base_url: https://www.example.org
+
+    # Name der Website in Claude
+    site_name: Musterverein
+
+    # Eigene Hinweise an Claude
+    instructions: |
+        Nachrichten beginnen mit Ort und Datum.
+        Zur deutschen Startseite gibt es eine englische Fassung; bei Änderungen darauf hinweisen.
+
+    # Ordner, die Claude nicht sieht, z. B. gekaufte Themes
+    blocked_folders: [files/mein-theme]
+
+    # Felder weiterer Erweiterungen freigeben
+    extra_fields:
+        tl_news: [mein_feld]
+
+    # Weitere Modul- und Seitenarten freigeben
+    extra_types:
+        tl_module: [faqlist]
+```
+
+`extra_fields` und `extra_types` lehnen die bekannten heiklen Felder und Arten des Contao-Kerns ab (Rechte, Mitgliederdaten, freier Code, Mailversand). Für Felder anderer Erweiterungen gibt es diese Prüfung nicht: Gib nur frei, dessen Wirkung du kennst. Welche gefüllten Felder eines Eintrags gesperrt sind, nennt `get_item` unter `nur_im_backend`.
+
+`require_two_factor: false` ist nur für lokale Testsysteme gedacht.
+
+Ohne weitere Einstellung sind freigegeben: übliche Inhaltsfelder des Contao-Kerns, RockSolid Slider und Columns sowie die Lead-Zuordnung einzelner Formularfelder. Elemente aus RockSolid Custom Elements bleiben gesperrt, weil ihre Daten beim Speichern verloren gehen könnten.
+
+**Hinter einem Proxy oder Loadbalancer** muss Contao ihn über die Umgebungsvariable `TRUSTED_PROXIES` kennen. Sonst erkennt es https nicht, und alle Besucher zählen als eine Adresse.
+
+## Wenn etwas nicht geht
+| Meldung | Ursache |
+|---|---|
+| 404 unter `/claude-mcp` | Die Domain steht in keinem Startpunkt, die Seite läuft ohne https oder der Not-Aus ist aktiv. Hinter einem Proxy fehlt vermutlich `TRUSTED_PROXIES`. |
+| „Zwei-Faktor-Anmeldung fehlt“ | Schritt 1 nachholen. |
+| Anmeldung klappt, danach immer 401 | Vermutlich reicht der Webserver den `Authorization`-Header nicht an PHP weiter. |
+| Verbindung getrennt | Nach einer Änderung von Passwort oder zweitem Faktor ist das gewollt, einfach neu verbinden. |
+| „Unerwarteter Fehler“ mit Kennung | Die Kennung im Log unter `var/logs` suchen. |
+
+## Not-Aus
+Im Backend unter System > „Claude-Zugang“ einzelne Verbindungen trennen oder alles abschalten. Ohne Backend: die Datei `var/claude-mcp.disabled` anlegen. Schon verschickte Vorschaulinks bleiben bis zu 24 Stunden gültig, denn sie kommen von Contao selbst.
+
+## Entfernen
+Bundle im Contao Manager entfernen und die Datenbank aktualisieren. Dabei wird die Tabelle `tl_claude_mcp` gelöscht; Inhalte sind nicht betroffen.

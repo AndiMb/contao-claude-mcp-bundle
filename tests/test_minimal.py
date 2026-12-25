@@ -1,0 +1,29 @@
+"""Das Bundle ohne News-, Kalender- und andere Erweiterungen (start.sh minimal)."""
+import os, sys
+sys.path.insert(0, os.path.dirname(__file__))
+from test_mcp import Mcp, browser, connect, sql
+
+
+def test_core_only(browser):
+    sql("INSERT INTO tl_page (pid,tstamp,sorting,title,alias,type,language,fallback,published,dns,urlPrefix,useSSL) VALUES (0,1,128,'Start','start','root','de',1,1,'','',0)")
+    root = int(sql("SELECT id FROM tl_page WHERE pid=0"))
+    m = Mcp(connect(browser)["access_token"])
+    o = m("site_overview")
+    assert o["nachrichtenarchive"] == o["kalender"] == [] and "news" not in o["typen"] and "event" not in o["typen"]
+    tools = {t["name"]: t for t in m.rpc("tools/list").json()["result"]["tools"]}
+    assert "news" not in tools["create_item"]["inputSchema"]["properties"]["type"]["enum"]
+    p = m("create_item", type="page", parent_id=root, fields={"title": "Neu"})["angelegt"]
+    a = p["enthaelt"]["article"][0]["id"]
+    c = m("create_item", type="content", parent_id=a, parent_type="article", fields={"type": "text", "text": "<p>Hallo</p>"})["angelegt"]
+    m.approve("update_item", type="content", id=c["id"], version=c["version"], fields={"text": "<p>Neu</p>"})
+    assert m("search", query="Neu")["treffer"]
+    m.fail("list_items", type="news", parent_id=1)
+    assert m("get_item", type="page", id=p["id"])["veroeffentlicht"] is False
+
+
+def test_contao_manager_accepts_package():
+    """Der Contao Manager vergleicht nur require mit der kleinsten Version der Installation (5.7.* => 5.7.0)."""
+    import json
+    with open(os.path.join(os.path.dirname(__file__), "..", "composer.json"), encoding="utf8") as f:
+        c = json.load(f)
+    assert c["require"]["contao/core-bundle"] == "5.7.*" and c["conflict"]["contao/core-bundle"] == "<5.7.19"

@@ -1,0 +1,15 @@
+services:
+    _defaults:
+        autowire: true
+        autoconfigure: true
+
+    AndiMb\ContaoClaudeMcpBundle\:
+        resource: ../src/
+        exclude:
+            - ../src/ContaoClaudeMcpBundle.php
+            - ../src/ContaoManager/
+            - ../src/Mcp/{FileGuard,McpTable,Schema,ToolError,Values}.php
+
+    AndiMb\ContaoClaudeMcpBundle\Controller\:
+        resource: ../src/Controller/
+        tags: [controller.service_arguments]

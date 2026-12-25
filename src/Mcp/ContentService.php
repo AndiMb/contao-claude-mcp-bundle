@@ -1,0 +1,1106 @@
+<?php
+
+declare(strict_types=1);
+
+namespace AndiMb\ContaoClaudeMcpBundle\Mcp;
+
+use Contao\BackendUser;
+use Contao\Controller;
+use Contao\CoreBundle\Exception\ResponseException;
+use Contao\CoreBundle\Framework\ContaoFramework;
+use Contao\CoreBundle\Routing\ContentUrlGenerator;
+use Contao\DataContainer;
+use Contao\Input;
+use Contao\Model;
+use Contao\Model\Registry;
+use Contao\StringUtil;
+use Contao\System;
+use Contao\Versions;
+use Contao\Widget;
+use Doctrine\DBAL\Connection;
+use Symfony\Component\DependencyInjection\Attribute\Autowire;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\RequestStack;
+use Symfony\Component\HttpFoundation\Session\Attribute\AttributeBag;
+use Symfony\Component\HttpFoundation\Session\Session;
+use Symfony\Component\HttpFoundation\Session\Storage\MockArraySessionStorage;
+use Symfony\Component\HttpFoundation\UriSigner;
+use Symfony\Component\Routing\Generator\UrlGeneratorInterface;
+use Symfony\Component\Security\Core\Authentication\Token\Storage\TokenStorageInterface;
+use Symfony\Component\Security\Core\Authentication\Token\UsernamePasswordToken;
+use Symfony\Component\Security\Core\Exception\AuthenticationException;
+use Symfony\Component\Security\Core\User\UserCheckerInterface;
+use Symfony\Component\Security\Core\User\UserProviderInterface;
+use Contao\CoreBundle\Session\Attribute\ArrayAttributeBag;
+
+/** Lesen und Ändern von Datensätzen. Jede Änderung läuft in einer Transaktion: ganz oder gar nicht. */
+final class ContentService
+{
+    private Session|null $session = null;
+    private BackendUser|null $user = null;
+    private string $locale = 'en';
+
+    public function __construct(
+        private readonly ContaoFramework $framework,
+        private readonly Connection $db,
+        private readonly RequestStack $requestStack,
+        private readonly TokenStorageInterface $tokenStorage,
+        #[Autowire(service: 'contao.security.backend_user_provider')]
+        private readonly UserProviderInterface $userProvider,
+        #[Autowire(service: 'contao.security.user_checker')]
+        private readonly UserCheckerInterface $userChecker,
+        private readonly ContentUrlGenerator $urls,
+        private readonly UrlGeneratorInterface $router,
+        #[Autowire(service: 'uri_signer')]
+        private readonly UriSigner $signer,
+        #[Autowire('%contao.preview_script%')]
+        private readonly string $previewScript,
+        private readonly Config $config,
+    ) {
+    }
+
+    /** Meldet den Benutzer für diese eine Anfrage an. Prüft jedes Mal, ob er noch aktiv und Administrator ist. */
+    public function login(int $userId, string $credentials): void
+    {
+        $user = $this->activeAdmin($userId, $credentials);
+
+        // Im Versionsverlauf und Protokoll ist damit erkennbar, was über Claude geändert wurde.
+        $user->username .= ' (Claude)';
+        $this->user = $user;
+
+        $this->session = new Session(new MockArraySessionStorage());
+        foreach (['contao_backend' => '_contao_be_attributes', 'contao_frontend' => '_contao_fe_attributes'] as $name => $key) {
+            $bag = new ArrayAttributeBag($key);
+            $bag->setName($name);
+            $this->session->registerBag($bag);
+        }
+
+        $this->tokenStorage->setToken(new UsernamePasswordToken($user, 'contao_backend', $user->getRoles()));
+        $this->locale = $user->language ?: 'en';
+        $GLOBALS['TL_LANGUAGE'] = str_replace('_', '-', $this->locale);
+        $this->inBackend([], [], static function (): void {
+            System::loadLanguageFile('default');
+        });
+    }
+
+    /** Konto noch aktiv, Administrator und mit unverändertem Passwort und zweitem Faktor? */
+    public function activeAdmin(int $userId, string $credentials): BackendUser
+    {
+        $this->framework->initialize();
+        $denied = 'Der Benutzer darf den Claude-Zugang nicht mehr nutzen. Bitte neu verbinden.';
+        $username = $this->db->fetchOne('SELECT username FROM tl_user WHERE id=?', [$userId]) ?: throw new ToolError($denied);
+
+        try {
+            $user = $this->userProvider->loadUserByIdentifier($username);
+            $this->userChecker->checkPreAuth($user);
+        } catch (AuthenticationException) {
+            throw new ToolError($denied);
+        }
+
+        if (!$user instanceof BackendUser || !$user->isAdmin || ($this->config->require2fa && !$user->useTwoFactor) || !hash_equals($this->config->credentials($user), $credentials)) {
+            throw new ToolError($denied);
+        }
+
+        return $user;
+    }
+
+    public function userId(): int
+    {
+        return (int) $this->user?->id;
+    }
+
+    // ---------------------------------------------------------------- Lesen
+
+    public function overview(): array
+    {
+        $children = static fn (array $rows): array => array_map(static fn ($r) => array_filter($r, static fn ($v) => null !== $v && '' !== $v), $rows);
+        $overview = [
+            'startpunkte' => $children($this->db->fetchAllAssociative("SELECT id, title, language, dns AS domain, urlPrefix, published FROM tl_page WHERE pid=0 ORDER BY sorting")),
+            'nachrichtenarchive' => !isset(Schema::types()['news']) ? [] : $this->db->fetchAllAssociative('SELECT a.id, a.title, COUNT(n.id) AS anzahl FROM tl_news_archive a LEFT JOIN tl_news n ON n.pid=a.id GROUP BY a.id, a.title ORDER BY a.title'),
+            'kalender' => !isset(Schema::types()['event']) ? [] : $this->db->fetchAllAssociative('SELECT c.id, c.title, COUNT(e.id) AS anzahl FROM tl_calendar c LEFT JOIN tl_calendar_events e ON e.pid=c.id GROUP BY c.id, c.title ORDER BY c.title'),
+            'formulare' => $this->db->fetchAllAssociative('SELECT id, title FROM tl_form ORDER BY title'),
+            'themes' => $this->db->fetchAllAssociative('SELECT id, name FROM tl_theme ORDER BY name'),
+            'typen' => array_map(static fn ($d) => $d['label'], Schema::types()),
+        ];
+
+        // Contao speichert manche Zeichen kodiert, z. B. Klammern
+        array_walk_recursive($overview, static function (&$v): void {
+            \is_string($v) && $v = StringUtil::revertInputEncoding($v);
+        });
+
+        return $overview;
+    }
+
+    public function list(string $type, int|null $parent, string|null $parentType, int $limit, int $offset): array
+    {
+        $def = Schema::type($type);
+        $where = ['tstamp>0'];
+        $params = [];
+
+        if ($def['parents']) {
+            if (null === $parent && !('page' === $type)) {
+                throw new ToolError(\sprintf('Für %s bitte parent_id angeben (%s).', $def['label'], implode(' oder ', $def['parents'])));
+            }
+
+            $where[] = 'pid=?';
+            $params[] = $parent ?? 0;
+
+            if ('content' === $type) {
+                $where[] = 'ptable=?';
+                $params[] = $this->parentTable($type, $parentType);
+            }
+        }
+
+        $where = implode(' AND ', $where);
+        $order = match ($type) {
+            'news' => 'date DESC, id DESC',
+            'event' => 'startTime DESC, id DESC',
+            default => $def['sorted'] ? 'sorting, id' : $def['title'].', id',
+        };
+        $total = (int) $this->db->fetchOne("SELECT COUNT(*) FROM {$def['table']} WHERE $where", $params);
+        $rows = $this->db->fetchAllAssociative("SELECT * FROM {$def['table']} WHERE $where ORDER BY $order LIMIT ".min(100, max(1, $limit)).' OFFSET '.max(0, $offset), $params);
+
+        return ['anzahl_gesamt' => $total, 'eintraege' => array_map(fn ($r) => $this->summary($type, $r), $rows)];
+    }
+
+    public function search(string $query, array $types, int $limit): array
+    {
+        $words = array_slice(array_filter(preg_split('/\s+/u', trim($query))), 0, 6);
+
+        if (!$words) {
+            throw new ToolError('Bitte einen Suchbegriff angeben.');
+        }
+
+        $fields = [
+            'page' => ['title', 'alias', 'pageTitle', 'description'], 'article' => ['title', 'alias', 'teaser'],
+            'content' => ['headline', 'text', 'html', 'alt', 'caption', 'linkTitle', 'url'], 'news' => ['headline', 'alias', 'teaser', 'subheadline'],
+            'event' => ['title', 'alias', 'teaser', 'location', 'address'], 'form' => ['title'], 'form_field' => ['label', 'name', 'text'], 'module' => ['name', 'headline'],
+        ];
+        $out = [];
+
+        foreach ($types ?: array_intersect(['page', 'article', 'content', 'news', 'event'], array_keys(Schema::types())) as $type) {
+            $def = Schema::type($type);
+            $columns = array_intersect($fields[$type] ?? [$def['title']], array_keys($this->db->createSchemaManager()->listTableColumns($def['table'])) ?: []);
+            $columns = $columns ?: [$def['title']];
+            $and = $params = [];
+
+            foreach ($words as $word) {
+                // Contao speichert manche Zeichen kodiert, deshalb beide Schreibweisen suchen
+                $variants = array_unique([$word, StringUtil::specialchars($word), htmlentities($word, ENT_NOQUOTES)]);
+                $or = [];
+
+                foreach ($columns as $column) {
+                    foreach ($variants as $variant) {
+                        $or[] = "`$column` LIKE ?";
+                        $params[] = '%'.addcslashes($variant, '%_\\').'%';
+                    }
+                }
+
+                $and[] = '('.implode(' OR ', $or).')';
+            }
+
+            foreach ($this->db->fetchAllAssociative("SELECT * FROM {$def['table']} WHERE tstamp>0 AND ".implode(' AND ', $and).' ORDER BY id DESC LIMIT '.min(50, max(1, $limit)), $params) as $row) {
+                $out[] = ['type' => $type] + $this->summary($type, $row) + ['ort' => $this->trail($def['table'], $row)];
+            }
+        }
+
+        return $out;
+    }
+
+    public function get(string $type, int $id): array
+    {
+        $def = Schema::type($type);
+        $row = $this->row($type, $id);
+        $result = ['type' => $type, 'id' => $id, 'version' => $this->fingerprint($row), 'ort' => $this->trail($def['table'], $row)];
+
+        if ($def['live']) {
+            $result['veroeffentlicht'] = $this->isLive($def, $row);
+        }
+
+        if ($url = $this->url($type, $id)) {
+            $result['url'] = $url;
+        }
+
+        $result['felder'] = $this->readFields($type, $id);
+        $other = $this->otherFields($type, $id);
+        $other && $result['nur_im_backend'] = $other;
+        $children = [];
+
+        foreach (Schema::types() as $child => $childDef) {
+            if (!\in_array($type, $childDef['parents'], true) || 'theme' === $type) {
+                continue;
+            }
+
+            $sql = "SELECT * FROM {$childDef['table']} WHERE pid=? AND tstamp>0".('content' === $child ? ' AND ptable='.$this->db->quote($def['table']) : '');
+            $rows = $this->db->fetchAllAssociative($sql.' ORDER BY '.($childDef['sorted'] ? 'sorting' : 'id DESC').' LIMIT 60', [$id]);
+
+            if ($rows) {
+                $children[$child] = array_map(fn ($r) => $this->summary($child, $r), $rows);
+            }
+        }
+
+        return $result + ($children ? ['enthaelt' => $children] : []);
+    }
+
+    /** Welche Felder gibt es, was bedeuten sie und welche Werte sind erlaubt? */
+    public function describe(string $type, int|null $id, string|null $subtype, int|null $parent, string|null $parentType): array
+    {
+        $def = Schema::type($type);
+        $this->db->beginTransaction();
+
+        try {
+            if (!$id) {
+                $id = $this->insert($type, $parent ?? $this->anyParent($type, $parentType), $parentType, null);
+                $subtype && $this->save($type, $id, ['type' => $subtype]);
+            }
+
+            return $this->inBackend($this->query($type, $id, 'edit'), [], function () use ($def, $type, $id): array {
+                $dc = $this->editor($type, $id);
+                $record = $dc->getCurrentRecord();
+                $out = [];
+
+                foreach ($dc->visibleFields() as $field) {
+                    if (Schema::isBlocked($def['table'], $field)) {
+                        continue;
+                    }
+
+                    $dca = $GLOBALS['TL_DCA'][$def['table']]['fields'][$field];
+                    $dc->field = $dc->inputName = $field;
+                    $info = ['label' => \is_array($dca['label'] ?? null) ? (string) ($dca['label'][0] ?? $field) : $field, 'art' => $dca['inputType']];
+                    ($dca['label'][1] ?? '') && $info['hilfe'] = strip_tags((string) $dca['label'][1]);
+                    ($dca['eval']['mandatory'] ?? false) && $info['pflicht'] = true;
+                    ($dca['eval']['multiple'] ?? false) && $info['liste'] = true;
+                    isset($dca['eval']['rgxp']) && $info['format'] = $dca['eval']['rgxp'];
+                    isset($dca['eval']['maxlength']) && $info['max_laenge'] = $dca['eval']['maxlength'];
+                    (isset($dca['eval']['rte']) || ($dca['eval']['allowHtml'] ?? false)) && $info['html'] = true;
+
+                    if (isset($GLOBALS['BE_FFL'][$dca['inputType']]) && !\in_array($dca['inputType'], ['fileTree', 'pageTree', 'picker'], true)) {
+                        try {
+                            $attributes = Widget::getAttributesFromDca($dca, $field, $record[$field] ?? null, $field, $def['table'], $dc);
+                            $options = $this->options($attributes['options'] ?? []);
+                            $options && $info['werte'] = \array_slice($options, 0, 80, true);
+                        } catch (\Throwable) {
+                            // Optionen sind nur eine Hilfe
+                        }
+                    }
+
+                    $out[$field] = $info;
+                }
+
+                return $out;
+            });
+        } finally {
+            $this->rollBack();
+        }
+    }
+
+    public function versions(string $type, int $id): array
+    {
+        $def = Schema::type($type);
+        $this->row($type, $id);
+
+        return array_map(
+            static fn ($v) => ['version' => (int) $v['version'], 'datum' => date('Y-m-d H:i', (int) $v['tstamp']), 'von' => $v['username'], 'aktiv' => (bool) $v['active']],
+            $this->db->fetchAllAssociative('SELECT version, tstamp, username, active FROM tl_version WHERE fromTable=? AND pid=? ORDER BY version DESC LIMIT 30', [$def['table'], $id]),
+        );
+    }
+
+    public function trash(): array
+    {
+        $rows = $this->db->fetchAllAssociative('SELECT u.id, u.tstamp, u.fromTable, u.affectedRows, u.data, b.username FROM tl_undo u LEFT JOIN tl_user b ON b.id=u.pid ORDER BY u.id DESC LIMIT 30');
+        $out = [];
+
+        foreach ($rows as $row) {
+            if (!$type = Schema::byTable($row['fromTable'])) {
+                continue;
+            }
+
+            $first = StringUtil::deserialize($row['data'], true)[$row['fromTable']][0] ?? [];
+            $out[] = ['papierkorb_id' => (int) $row['id'], 'type' => $type, 'titel' => $this->title($type, $first), 'datensaetze' => (int) $row['affectedRows'], 'geloescht_am' => date('Y-m-d H:i', (int) $row['tstamp']), 'von' => $row['username']];
+        }
+
+        return $out;
+    }
+
+    // ---------------------------------------------------------------- Ändern
+
+    /** Führt eine Änderung aus und liefert den Vergleich. Bei $commit=false wird alles zurückgerollt (echte Vorschau). */
+    public function transact(bool $commit, \Closure $change): array
+    {
+        $this->db->beginTransaction();
+
+        try {
+            $result = $change();
+
+            if ($commit) {
+                $this->db->commit();
+
+                return $result;
+            }
+        } catch (\Throwable $e) {
+            $this->rollBack();
+
+            throw $e;
+        }
+
+        $this->rollBack();
+
+        return $result;
+    }
+
+    public function create(string $type, int|null $parent, string|null $parentType, int|null $after, array $fields): array
+    {
+        $def = $this->assertCan($type, 'create');
+        $this->rejectLiveFields($def, $fields);
+
+        if ($def['parents'] && null === $parent) {
+            throw new ToolError('parent_id fehlt.');
+        }
+
+        $id = $this->insert($type, $parent ?? 0, $parentType, $after);
+
+        $this->save($type, $id, $fields, true);
+
+        // Inhaltselemente und Formularfelder sind in Contao von Anfang an sichtbar
+        if (str_starts_with((string) $def['live'], '!')) {
+            $this->setLive($type, $id, false);
+        }
+
+        return $this->get($type, $id);
+    }
+
+    public function update(string $type, int $id, array $fields): array
+    {
+        $def = $this->assertWritable($type);
+        $this->rejectLiveFields($def, $fields);
+
+        if (!$fields) {
+            throw new ToolError('Keine Felder angegeben.');
+        }
+
+        $this->assertRecord($type, $id);
+        $before = $this->readFields($type, $id);
+        $this->save($type, $id, $fields);
+
+        return ['aenderungen' => $this->diff($before, $this->readFields($type, $id)), 'version' => $this->fingerprint($this->row($type, $id))];
+    }
+
+    public function publish(string $type, int $id, bool $live): array
+    {
+        $def = $this->assertWritable($type);
+
+        if (!$def['live']) {
+            throw new ToolError($def['label'].' kennt kein Veröffentlichen.');
+        }
+
+        $this->assertRecord($type, $id);
+        $before = $this->isLive($def, $this->row($type, $id));
+        $this->setLive($type, $id, $live);
+        $result = ['vorher' => $before ? 'sichtbar' : 'nicht sichtbar', 'nachher' => $live ? 'sichtbar' : 'nicht sichtbar'];
+
+        // Eine Seite ohne veröffentlichten Artikel ist öffentlich leer.
+        if ('page' === $type && $live) {
+            $hidden = $this->db->fetchAllAssociative('SELECT id, title FROM tl_article WHERE pid=? AND published=0', [$id]);
+            $hidden && $result['achtung'] = ['text' => 'Diese Artikel der Seite sind noch nicht veröffentlicht und erscheinen nicht:', 'artikel' => $hidden];
+        }
+
+        if ('article' === $type && $live && !$this->db->fetchOne('SELECT p.published FROM tl_page p JOIN tl_article a ON a.pid=p.id WHERE a.id=?', [$id])) {
+            $result['achtung'] = 'Die Seite dieses Artikels ist nicht veröffentlicht.';
+        }
+
+        return $result;
+    }
+
+    public function move(string $type, int $id, int $parent, string|null $parentType, int|null $after): array
+    {
+        $def = $this->assertCan($type, 'move');
+        $this->assertRecord($type, $id);
+        $before = $this->trail($def['table'], $this->row($type, $id));
+        $protection = $this->protection($def['table'], $this->row($type, $id));
+        $this->position($type, $id, 'cut', $parent, $parentType, $after);
+        $this->assertSameProtection($protection, $type, $id);
+
+        return ['vorher' => $before, 'nachher' => $this->trail($def['table'], $this->row($type, $id)), 'reihenfolge' => $this->siblings($type, $id)];
+    }
+
+    public function copy(string $type, int $id, int|null $parent, string|null $parentType, int|null $after, bool $children): array
+    {
+        $def = $this->assertCan($type, 'copy');
+        $this->assertRecord($type, $id);
+        $protection = $this->protection($def['table'], $this->row($type, $id));
+        $new = $this->position($type, $id, 'copy', $parent ?? 0, $parentType, $after, $children);
+
+        $this->assertSameProtection($protection, $type, $new);
+
+        if ($def['live'] && $this->isLive($def, $this->row($type, $new))) {
+            $this->setLive($type, $new, false);
+        }
+
+        return $this->get($type, $new);
+    }
+
+    public function delete(string $type, int $id): array
+    {
+        $def = $this->assertCan($type, 'delete');
+        $row = $this->row($type, $id);
+
+        if ($def['live'] && $this->isLive($def, $row)) {
+            throw new ToolError($def['label'].' ist noch sichtbar. Zum Schutz bitte erst mit set_published ausblenden, dann löschen.');
+        }
+
+        if ('page' === $type && $this->db->fetchOne('SELECT COUNT(*) FROM tl_page WHERE pid=?', [$id])) {
+            throw new ToolError('Die Seite hat Unterseiten. Diese bitte zuerst einzeln verschieben oder löschen.');
+        }
+
+        $this->inBackend($this->query($type, $id, 'delete'), [], fn () => $this->editor($type, $id)->delete(true));
+        $undo = $this->db->fetchAssociative('SELECT id, affectedRows FROM tl_undo WHERE fromTable=? ORDER BY id DESC LIMIT 1', [$def['table']]);
+
+        return ['geloescht' => $this->title($type, $row), 'datensaetze' => (int) $undo['affectedRows'], 'papierkorb_id' => (int) $undo['id']];
+    }
+
+    public function restoreVersion(string $type, int $id, int $version): array
+    {
+        $def = $this->assertWritable($type);
+        $before = $this->readFields($type, $id);
+        $data = $this->db->fetchOne('SELECT data FROM tl_version WHERE fromTable=? AND pid=? AND version=?', [$def['table'], $id, $version]);
+
+        if (false === $data) {
+            throw new ToolError('Diese Version gibt es nicht. Siehe list_versions.');
+        }
+
+        $this->assertRecord($type, $id);
+
+        // Gesperrte Felder dürfen auch über alte Versionen nicht verändert werden
+        $old = StringUtil::deserialize($data, true);
+        $row = $this->row($type, $id);
+
+        $this->inBackend($this->query($type, $id, 'edit'), [], function () use ($def, $old, $row): void {
+            $this->load($def['table']);
+
+            foreach ($old as $field => $value) {
+                if (\array_key_exists($field, $row) && !Schema::isBlocked($def['table'], $field) && (string) $value !== (string) $row[$field]) {
+                    Schema::assertValue($def['table'], $field, StringUtil::deserialize($value));
+                }
+
+                if (\array_key_exists($field, $row) && !\in_array($field, ['id', 'pid', 'ptable', 'sorting', 'tstamp'], true) && Schema::isBlocked($def['table'], $field) && (string) $value !== (string) $row[$field]) {
+                    throw new ToolError(\sprintf('Diese Version ändert das gesperrte Feld „%s“. Bitte im Backend wiederherstellen.', $field));
+                }
+            }
+        });
+
+        $this->inBackend($this->query($type, $id, 'edit'), [], function () use ($type, $id, $def, $version): void {
+            $dc = $this->editor($type, $id);
+            (new Versions($def['table'], $id))->restore($version);
+            DataContainer::clearCurrentRecordCache($id, $def['table']);
+            $dc->invalidateCacheTags();
+        });
+
+        // Eine alte Fassung darf nicht nebenbei etwas veröffentlichen oder ausblenden
+        if ($def['live'] && $this->isLive($def, $this->row($type, $id)) !== $this->isLive($def, $row)) {
+            $this->setLive($type, $id, $this->isLive($def, $row));
+        }
+
+        // Contao leert beim Wiederherstellen auch Felder, die es zur Zeit der alten Fassung noch nicht gab
+        $now = $this->row($type, $id);
+        $this->inBackend($this->query($type, $id, 'edit'), [], function () use ($def, $row, $now): void {
+            $this->load($def['table']);
+
+            foreach ($now as $field => $value) {
+                if ('tstamp' !== $field && ltrim((string) $def['live'], '!') !== $field && Schema::isBlocked($def['table'], $field) && ((string) $value ?: '') !== ((string) $row[$field] ?: '')) {
+                    throw new ToolError(\sprintf('Diese Version würde das gesperrte Feld „%s“ zurücksetzen. Bitte im Backend wiederherstellen.', $field));
+                }
+            }
+        });
+
+        return ['aenderungen' => $this->diff($before, $this->readFields($type, $id))];
+    }
+
+    public function undelete(int $undoId): array
+    {
+        $undo = $this->db->fetchAssociative('SELECT * FROM tl_undo WHERE id=?', [$undoId]);
+        $type = $undo ? Schema::byTable($undo['fromTable']) : null;
+
+        if (!$type) {
+            throw new ToolError('Eintrag im Papierkorb nicht gefunden.');
+        }
+
+        $def = $this->assertCan($type, 'delete');
+
+        $data = StringUtil::deserialize($undo['data'], true);
+        $id = (int) ($data[$undo['fromTable']][0]['id'] ?? 0);
+
+        foreach ($data as $table => $records) {
+            foreach ($records as $record) {
+                Schema::assertType($table, $record['type'] ?? '');
+            }
+        }
+
+        $this->inBackend(['do' => 'undo', 'act' => 'undo', 'id' => $undoId], [], function (): void {
+            $this->load('tl_undo');
+            $this->swallow(static fn () => (new McpTable('tl_undo'))->undo());
+        });
+
+        if (!$this->db->fetchOne("SELECT id FROM {$undo['fromTable']} WHERE id=?", [$id])) {
+            throw new ToolError('Wiederherstellen ist fehlgeschlagen.');
+        }
+
+        // Sichtbar wird etwas nur über set_published
+        if ($hidden = $def['live'] && $this->isLive($def, $this->row($type, $id))) {
+            $this->setLive($type, $id, false);
+        }
+
+        return ['wiederhergestellt' => $this->get($type, $id)] + ($hidden ? ['hinweis' => 'Der Eintrag war beim Löschen sichtbar. Er kommt ausgeblendet zurück.'] : []);
+    }
+
+    /** Zeitlich begrenzter Link, der auch Unveröffentlichtes zeigt. */
+    public function previewLink(string $type, int $id): array
+    {
+        if ('content' === $type) {
+            $row = $this->row('content', $id);
+            [$type, $id] = [Schema::byTable($row['ptable']) ?? '', (int) $row['pid']];
+        }
+
+        if ('article' === $type) {
+            [$type, $id] = ['page', (int) $this->row('article', $id)['pid']];
+        }
+
+        if (!$this->previewScript || !$url = $this->url($type, $id)) {
+            throw new ToolError('Für diesen Inhalt gibt es keine eigene Adresse. Bitte die Seite angeben, auf der er erscheint.');
+        }
+
+        $parts = parse_url($url);
+        $origin = $parts['scheme'].'://'.$parts['host'].(isset($parts['port']) ? ':'.$parts['port'] : '');
+        $this->db->insert('tl_preview_link', [
+            'tstamp' => time(), 'url' => $origin.$this->previewScript.($parts['path'] ?? '/'), 'showUnpublished' => 1, 'restrictToUrl' => 1,
+            'createdAt' => time(), 'expiresAt' => time() + 86400, 'published' => 1, 'createdBy' => $this->userId(),
+        ]);
+        $link = $origin.$this->router->generate('contao_preview_link', ['id' => $this->db->lastInsertId()]);
+
+        return ['vorschau' => $this->signer->sign($link), 'gueltig_bis' => date('Y-m-d H:i', time() + 86400), 'hinweis' => 'Wer den Link hat, sieht auch Unveröffentlichtes auf dieser Seite.'];
+    }
+
+    /** Stand, auf den sich ein Freigabecode bezieht. */
+    public function state(array $args): string
+    {
+        return match (true) {
+            isset($args['type'], $args['id']) => $this->currentVersion($args['type'], (int) $args['id']),
+            isset($args['path']) => $this->fingerprint($this->db->fetchAssociative('SELECT * FROM tl_files WHERE path=?', [$args['path']]) ?: []),
+            isset($args['trash_id']) => $this->fingerprint($this->db->fetchAssociative('SELECT * FROM tl_undo WHERE id=?', [$args['trash_id']]) ?: []),
+            default => '',
+        };
+    }
+
+    /** Prüfsumme des Datensatzes. Verhindert, dass zwischenzeitliche Änderungen überschrieben werden. */
+    public function fingerprint(array $row): string
+    {
+        return substr(hash('sha256', serialize($row)), 0, 16);
+    }
+
+    public function currentVersion(string $type, int $id): string
+    {
+        return $this->fingerprint($this->row($type, $id));
+    }
+
+    // ---------------------------------------------------------------- Intern
+
+    private function insert(string $type, int $parent, string|null $parentType, int|null $after): int
+    {
+        return $this->position($type, null, 'create', $parent, $parentType, $after);
+    }
+
+    private function position(string $type, int|null $id, string $act, int $parent, string|null $parentType, int|null $after, bool $children = false): int
+    {
+        $def = Schema::type($type);
+        $table = $def['table'];
+        $ptable = $def['parents'] ? $this->parentTable($type, $parentType) : null;
+
+        if ($ptable && $parent > 0 && !$this->db->fetchOne("SELECT id FROM $ptable WHERE id=?", [$parent])) {
+            throw new ToolError('Das Ziel (parent_id '.$parent.') gibt es nicht.');
+        }
+
+        if ($def['parents'] && 0 === $parent && 'page' !== $type) {
+            throw new ToolError('parent_id fehlt.');
+        }
+
+        $query = ['do' => $def['do'], 'table' => $table, 'act' => $act, 'mode' => DataContainer::PASTE_INTO, 'pid' => $parent];
+        $id && $query['id'] = $id;
+        $children && $query['childs'] = '1';
+
+        if ($def['sorted']) {
+            $scope = 'pid=?'.('tl_content' === $table ? ' AND ptable='.$this->db->quote($ptable) : '').($id && 'cut' === $act ? ' AND id!='.$id : '');
+
+            if (null === $after) {
+                $after = (int) $this->db->fetchOne("SELECT id FROM $table WHERE $scope ORDER BY sorting DESC, id DESC LIMIT 1", [$parent]);
+            } elseif ($after > 0 && !$this->db->fetchOne("SELECT id FROM $table WHERE $scope AND id=?", [$parent, $after])) {
+                throw new ToolError('after_id liegt nicht unter parent_id.');
+            }
+
+            if ($after > 0) {
+                $query['mode'] = DataContainer::PASTE_AFTER;
+                $query['pid'] = $after;
+            }
+        }
+
+        $bag = $this->session->getBag('contao_backend');
+
+        return $this->inBackend($query, [], function () use ($type, $id, $act, $ptable, $table, $bag): int {
+            $dc = $this->editor($type, $id, $ptable);
+
+            if ('cut' === $act) {
+                $dc->cut(true);
+                $dc->invalidateCacheTags();
+
+                return (int) $id;
+            }
+
+            if ('copy' === $act) {
+                $new = (int) $dc->copy(true);
+            } else {
+                $this->swallow(static fn () => $dc->create());
+                $new = (int) (array_slice($bag->get('new_records')[$table] ?? [], -1)[0] ?? 0);
+            }
+
+            return $new ?: throw new ToolError('Anlegen ist fehlgeschlagen.');
+        });
+    }
+
+    /** Speichert Felder über den Contao-Editor. Mehrere Durchgänge, weil z. B. „type“ erst weitere Felder einblendet. */
+    private function save(string $type, int $id, array $fields, bool $complete = false): void
+    {
+        $def = Schema::type($type);
+        $table = $def['table'];
+
+        [$pending, $selectorFields, $hasAlias] = $this->inBackend($this->query($type, $id, 'edit'), [], function () use ($table, $fields): array {
+            $this->load($table);
+            $dca = $GLOBALS['TL_DCA'][$table];
+            $values = [];
+
+            foreach ($fields as $field => $value) {
+                if (Schema::isBlocked($table, (string) $field)) {
+                    throw new ToolError(\sprintf('Das Feld „%s“ gibt es nicht oder es ist für Claude gesperrt.', $field));
+                }
+
+                Schema::assertValue($table, $field, $value);
+                $values[$field] = Values::toPost($dca['fields'][$field], $value, $field);
+            }
+
+            return [$values, array_flip($dca['palettes']['__selector__'] ?? []), isset($dca['fields']['alias']['save_callback'])];
+        });
+
+        // Wie im Backend: ein leer abgeschicktes Alias-Feld lässt Contao den Alias erzeugen
+        $autoAlias = $complete && !isset($pending['alias']) && $hasAlias;
+        $autoAlias && $pending['alias'] = '';
+        $first = true;
+
+        while ($pending || ($first && $complete)) {
+            $post = $pending;
+
+            // Zuerst nur die Schalter, die über weitere Felder entscheiden
+            $selectors = array_intersect_key($pending, $selectorFields);
+
+            if ($first && $selectors) {
+                $post = $selectors;
+            }
+
+            $handled = $this->pass($type, $id, $post);
+            $pending = array_diff_key($pending, array_flip($handled));
+
+            if (!$handled && $autoAlias && ['alias'] === array_keys($pending)) {
+                break;
+            }
+
+            if (!$handled && $pending && !($first && $selectors)) {
+                throw new ToolError(\sprintf('Diese Felder gibt es für diesen Eintrag nicht: %s. Siehe describe_fields.', implode(', ', array_keys($pending))));
+            }
+
+            $first = false;
+        }
+
+        if ($complete) {
+            $this->assertComplete($type, $id);
+        }
+    }
+
+    private function pass(string $type, int $id, array $post): array
+    {
+        $table = Schema::type($type)['table'];
+        // Contao hält Modelle im Speicher; ohne Leeren sähen Prüfungen den Stand vor dem letzten Durchgang
+        Registry::getInstance()->reset();
+
+        return $this->inBackend($this->query($type, $id, 'edit'), $post + ['FORM_SUBMIT' => $table], function () use ($type, $id): array {
+            $dc = $this->editor($type, $id);
+            $this->swallow(static fn () => $dc->edit());
+
+            if ($dc->fieldErrors) {
+                throw new ToolError('Contao hat die Eingabe abgelehnt: '.implode(' | ', array_map(static fn ($f, $e) => "$f: $e", array_keys($dc->fieldErrors), $dc->fieldErrors)));
+            }
+
+            $flash = $this->session->getFlashBag()->all();
+            $errors = array_merge(...array_values(array_filter($flash, static fn ($k) => str_contains((string) $k, 'error'), ARRAY_FILTER_USE_KEY)) ?: [[]]);
+
+            if ($errors) {
+                throw new ToolError('Contao hat die Änderung abgelehnt: '.strip_tags(implode(' ', $errors)));
+            }
+
+            return $dc->handled;
+        });
+    }
+
+    private function assertComplete(string $type, int $id): void
+    {
+        $table = Schema::type($type)['table'];
+        $missing = $this->inBackend($this->query($type, $id, 'edit'), [], function () use ($type, $id, $table): array {
+            $dc = $this->editor($type, $id);
+            $record = $dc->getCurrentRecord();
+            $missing = [];
+
+            foreach ($dc->visibleFields() as $field) {
+                $dca = $GLOBALS['TL_DCA'][$table]['fields'][$field] ?? [];
+
+                if (($dca['eval']['mandatory'] ?? false) && \in_array($record[$field] ?? null, [null, '', 'a:0:{}'], true)) {
+                    $missing[] = $field;
+                }
+            }
+
+            return $missing;
+        });
+
+        if ($missing) {
+            throw new ToolError('Pflichtfelder fehlen: '.implode(', ', $missing).'. Es wurde nichts angelegt.');
+        }
+
+        // Ohne diesen Schritt bliebe der Datensatz für Contao ein leerer Entwurf
+        if (!$this->db->fetchOne("SELECT tstamp FROM $table WHERE id=?", [$id])) {
+            $this->db->update($table, ['tstamp' => time()], ['id' => $id]);
+            DataContainer::clearCurrentRecordCache($id, $table);
+        }
+    }
+
+    private function setLive(string $type, int $id, bool $live): void
+    {
+        $field = (string) Schema::type($type)['live'];
+        $inverse = str_starts_with($field, '!');
+        $field = ltrim($field, '!');
+        $value = ($inverse ? !$live : $live) ? '1' : '';
+
+        if (!\in_array($field, $this->pass($type, $id, [$field => $value]), true)) {
+            throw new ToolError('Dieser Eintrag lässt sich nicht ein- oder ausblenden.');
+        }
+    }
+
+    private function editor(string $type, int|null $id, string|null $ptable = null): McpTable
+    {
+        $table = Schema::type($type)['table'];
+        $this->load($table);
+
+        if ('content' === $type) {
+            $GLOBALS['TL_DCA'][$table]['config']['ptable'] = $ptable ?? $this->db->fetchOne('SELECT ptable FROM tl_content WHERE id=?', [$id]);
+        }
+
+        return new McpTable($table);
+    }
+
+    private function query(string $type, int $id, string $act): array
+    {
+        $def = Schema::type($type);
+        $do = $def['do'];
+
+        if ('content' === $type) {
+            $parent = Schema::byTable((string) $this->db->fetchOne('SELECT ptable FROM tl_content WHERE id=?', [$id]));
+            $do = $parent ? Schema::TYPES[$parent]['do'] : $do;
+        }
+
+        return ['do' => $do, 'table' => $def['table'], 'act' => $act, 'id' => $id];
+    }
+
+    /** Simuliert eine Backend-Anfrage, ohne dass eine echte Sitzung oder ein Cookie entsteht. */
+    private function inBackend(array $query, array $post, \Closure $fn): mixed
+    {
+        $query = array_map(static fn ($v) => \is_int($v) ? (string) $v : $v, $query);
+        $request = Request::create($this->config->baseUrl().'/contao?'.http_build_query($query), 'POST', $post);
+        $request->attributes->set('_scope', 'backend');
+        $request->attributes->set('_route', 'contao_backend');
+        $request->setSession($this->session);
+        $request->setLocale($this->locale);
+        $this->requestStack->push($request);
+
+        try {
+            return $fn();
+        } finally {
+            $this->requestStack->pop();
+        }
+    }
+
+    /** Contao beendet Aktionen mit einer Weiterleitung per Exception; die ist hier das Erfolgszeichen. */
+    private function swallow(\Closure $fn): void
+    {
+        try {
+            $fn();
+        } catch (ResponseException) {
+        }
+    }
+
+    /** Nur innerhalb von inBackend() aufrufen: Contao hält Felddefinitionen je Anfrage getrennt. */
+    private function load(string $table): void
+    {
+        System::loadLanguageFile($table);
+        Controller::loadDataContainer($table);
+    }
+
+    private function row(string $type, int $id): array
+    {
+        $def = Schema::type($type);
+
+        return $this->db->fetchAssociative("SELECT * FROM {$def['table']} WHERE id=?", [$id]) ?: throw new ToolError(\sprintf('%s %d gibt es nicht.', $def['label'], $id));
+    }
+
+    private function readFields(string $type, int $id): array
+    {
+        $table = Schema::type($type)['table'];
+        $this->row($type, $id);
+        DataContainer::clearCurrentRecordCache($id, $table);
+
+        return $this->inBackend($this->query($type, $id, 'edit'), [], function () use ($type, $id, $table): array {
+            $dc = $this->editor($type, $id);
+            $record = $dc->getCurrentRecord();
+            $out = [];
+
+            foreach ($dc->visibleFields() as $field) {
+                if (!Schema::isBlocked($table, $field)) {
+                    $value = Values::toJson($GLOBALS['TL_DCA'][$table]['fields'][$field], $record[$field] ?? null);
+
+                    if (!Values::isEmpty($value)) {
+                        $out[$field] = $value;
+                    }
+                }
+            }
+
+            return $out;
+        });
+    }
+
+    /** Gefüllte Felder, die Claude weder lesen noch ändern darf (nur die Namen). */
+    private function otherFields(string $type, int $id): array
+    {
+        $table = Schema::type($type)['table'];
+
+        return $this->inBackend($this->query($type, $id, 'edit'), [], function () use ($type, $id, $table): array {
+            $dc = $this->editor($type, $id);
+            $record = $dc->getCurrentRecord();
+
+            return array_values(array_filter($dc->visibleFields(), static fn ($f) => Schema::isBlocked($table, $f) && isset($GLOBALS['TL_DCA'][$table]['fields'][$f]['inputType']) && !\in_array($record[$f] ?? null, [null, '', '0', 0, false, 'a:0:{}'], true)));
+        });
+    }
+
+    private function assertRecord(string $type, int $id): void
+    {
+        Schema::assertType(Schema::type($type)['table'], $this->row($type, $id)['type'] ?? '');
+    }
+
+    /** Alle Zugriffsbeschränkungen, die für einen Eintrag gelten, einschließlich der geerbten. */
+    private function protection(string $table, array $row): array
+    {
+        $out = [];
+
+        for ($i = 0; $i < 30 && $row; ++$i) {
+            if ($row['protected'] ?? false) {
+                $out[] = $table.':'.(string) ($row['groups'] ?? '');
+            }
+
+            $table = match ($table) {
+                'tl_content' => $row['ptable'] ?: 'tl_article',
+                'tl_page', 'tl_article' => 'tl_page',
+                'tl_news' => 'tl_news_archive',
+                'tl_calendar_events' => 'tl_calendar',
+                default => null,
+            };
+            $row = $table && ($row['pid'] ?? 0) ? $this->db->fetchAssociative("SELECT * FROM $table WHERE id=?", [$row['pid']]) ?: [] : [];
+        }
+
+        return $out;
+    }
+
+    private function assertSameProtection(array $before, string $type, int $id): void
+    {
+        if ($before !== $this->protection(Schema::type($type)['table'], $this->row($type, $id))) {
+            throw new ToolError('Dabei würde sich der Zugriffsschutz (nur für Mitglieder) ändern. Bitte im Backend erledigen.');
+        }
+    }
+
+    private function diff(array $before, array $after): array
+    {
+        $out = [];
+
+        foreach (array_unique([...array_keys($before), ...array_keys($after)]) as $field) {
+            if (($before[$field] ?? null) !== ($after[$field] ?? null)) {
+                $out[$field] = ['alt' => $before[$field] ?? null, 'neu' => $after[$field] ?? null];
+            }
+        }
+
+        return $out;
+    }
+
+    private function summary(string $type, array $row): array
+    {
+        $def = Schema::type($type);
+        $out = ['id' => (int) $row['id'], 'titel' => $this->title($type, $row)];
+        isset($row['type']) && '' !== $row['type'] && $out['art'] = $row['type'];
+        isset($row['alias']) && '' !== $row['alias'] && $out['alias'] = $row['alias'];
+        'news' === $type && $out['datum'] = date('Y-m-d H:i', (int) $row['time']);
+        'event' === $type && $out['beginn'] = date($row['addTime'] ? 'Y-m-d H:i' : 'Y-m-d', (int) $row['startTime']);
+        $def['live'] && $out['veroeffentlicht'] = $this->isLive($def, $row);
+
+        return $out;
+    }
+
+    private function title(string $type, array $row): string
+    {
+        $value = StringUtil::deserialize($row[Schema::type($type)['title']] ?? '');
+        $value = \is_array($value) ? ($value['value'] ?? '') : (string) $value;
+
+        if ('' === $value) {
+            $value = mb_substr(trim(preg_replace('/\s+/u', ' ', strip_tags((string) ($row['text'] ?? $row['html'] ?? $row['name'] ?? '')))), 0, 80);
+        }
+
+        return StringUtil::revertInputEncoding(strip_tags((string) $value));
+    }
+
+    private function trail(string $table, array $row): string
+    {
+        $parts = [];
+
+        for ($i = 0; $i < 12 && ($pid = (int) ($row['pid'] ?? 0)); ++$i) {
+            $table = match ($table) {
+                'tl_content' => $row['ptable'] ?: 'tl_article',
+                'tl_page', 'tl_article' => 'tl_page',
+                default => ($p = Schema::TYPES[Schema::byTable($table)]['parents'][0] ?? null) ? Schema::TYPES[$p]['table'] : '',
+            };
+
+            if (!($type = Schema::byTable($table)) || !$row = $this->db->fetchAssociative("SELECT * FROM $table WHERE id=?", [$pid])) {
+                break;
+            }
+
+            array_unshift($parts, \sprintf('%s „%s“ (%d)', Schema::TYPES[$type]['label'], $this->title($type, $row), $pid));
+        }
+
+        return implode(' > ', $parts);
+    }
+
+    private function siblings(string $type, int $id): array
+    {
+        $def = Schema::type($type);
+
+        if (!$def['sorted']) {
+            return [];
+        }
+
+        $row = $this->row($type, $id);
+        $rows = $this->db->fetchAllAssociative("SELECT * FROM {$def['table']} WHERE pid=?".('content' === $type ? ' AND ptable='.$this->db->quote($row['ptable']) : '').' ORDER BY sorting, id LIMIT 60', [$row['pid']]);
+
+        return array_map(fn ($r) => $r['id'].' '.$this->title($type, $r), $rows);
+    }
+
+    private function isLive(array $def, array $row): bool
+    {
+        return str_starts_with($def['live'], '!') ? !$row[ltrim($def['live'], '!')] : (bool) $row[$def['live']];
+    }
+
+    private function url(string $type, int $id): string|null
+    {
+        if (!\in_array($type, ['page', 'article', 'news', 'event'], true)) {
+            return null;
+        }
+
+        try {
+            /** @var class-string<Model> $class */
+            Registry::getInstance()->reset();
+            $class = Model::getClassFromTable(Schema::type($type)['table']);
+            $model = $class::findById($id);
+
+            return $model ? $this->urls->generate($model, [], UrlGeneratorInterface::ABSOLUTE_URL) : null;
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    private function options(array $options): array
+    {
+        $out = [];
+
+        foreach ($options as $key => $option) {
+            if (isset($option['value'])) {
+                '' !== $option['value'] && '-' !== $option['value'] && $out[(string) $option['value']] = trim(strip_tags((string) ($option['label'] ?? '')));
+            } elseif (\is_array($option)) {
+                $out += $this->options($option);
+            }
+        }
+
+        return $out;
+    }
+
+    private function parentTable(string $type, string|null $parentType): string
+    {
+        $def = Schema::type($type);
+
+        if ('content' === $type && !$parentType) {
+            throw new ToolError('Für Inhaltselemente bitte parent_type angeben: article, news, event oder content.');
+        }
+
+        $parentType ??= $def['parents'][0];
+
+        if (!\in_array($parentType, $def['parents'], true)) {
+            throw new ToolError('Ungültiger parent_type. Erlaubt: '.implode(', ', $def['parents']));
+        }
+
+        return Schema::type($parentType)['table'];
+    }
+
+    private function anyParent(string $type, string|null &$parentType): int
+    {
+        $def = Schema::type($type);
+
+        if (!$def['parents'] || 'page' === $type) {
+            return 'page' === $type ? (int) $this->db->fetchOne("SELECT id FROM tl_page WHERE pid=0 ORDER BY sorting LIMIT 1") : 0;
+        }
+
+        $parentType ??= $def['parents'][0];
+
+        return (int) $this->db->fetchOne('SELECT id FROM '.$this->parentTable($type, $parentType).' ORDER BY id LIMIT 1');
+    }
+
+    private function rejectLiveFields(array $def, array $fields): void
+    {
+        if ($def['live'] && \array_key_exists(ltrim($def['live'], '!'), $fields)) {
+            throw new ToolError('Sichtbarkeit wird nur über set_published geändert.');
+        }
+    }
+
+    private function assertWritable(string $type): array
+    {
+        $def = Schema::type($type);
+
+        if ($def['readonly'] ?? false) {
+            throw new ToolError($def['label'].' ist nur lesbar.');
+        }
+
+        return $def;
+    }
+
+    private function assertCan(string $type, string $action): array
+    {
+        $def = $this->assertWritable($type);
+
+        if (!\in_array($action, $def['can'], true)) {
+            throw new ToolError(\sprintf('„%s“ ist für %s über Claude nicht erlaubt. Bitte im Backend erledigen.', $action, $def['label']));
+        }
+
+        return $def;
+    }
+
+    private function rollBack(): void
+    {
+        while ($this->db->isTransactionActive()) {
+            $this->db->rollBack();
+        }
+    }
+}

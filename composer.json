@@ -1,0 +1,54 @@
+{
+    "name": "andimb/contao-claude-mcp-bundle",
+    "description": "Contao-Inhalte mit Claude bearbeiten (Claude Code, Desktop, Web, Handy): MCP-Server mit eigener Anmeldung, Vorschau und Freigabe.",
+    "type": "contao-bundle",
+    "keywords": [
+        "contao",
+        "mcp",
+        "claude",
+        "model-context-protocol"
+    ],
+    "license": "LGPL-3.0-or-later",
+    "authors": [
+        {
+            "name": "Andreas Hauffe"
+        }
+    ],
+    "require": {
+        "php": "^8.3",
+        "ext-fileinfo": "*",
+        "ext-gd": "*",
+        "composer-runtime-api": "^2.0",
+        "contao/core-bundle": "5.7.*",
+        "doctrine/dbal": "^3.6 || ^4.0",
+        "symfony/http-client": "^7.0",
+        "symfony/rate-limiter": "^7.0"
+    },
+    "require-dev": {
+        "contao/manager-plugin": "^2.0"
+    },
+    "suggest": {
+        "contao/news-bundle": "Nachrichten bearbeiten",
+        "contao/calendar-bundle": "Termine bearbeiten",
+        "ext-exif": "Fotos richtig drehen"
+    },
+    "conflict": {
+        "contao/core-bundle": "<5.7.19",
+        "contao/manager-plugin": "<2.0 || >=3.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "AndiMb\\ContaoClaudeMcpBundle\\": "src/"
+        }
+    },
+    "extra": {
+        "contao-manager-plugin": "AndiMb\\ContaoClaudeMcpBundle\\ContaoManager\\Plugin"
+    },
+    "config": {
+        "allow-plugins": {
+            "contao/manager-plugin": true,
+            "contao-components/installer": true,
+            "php-http/discovery": false
+        }
+    }
+}
