@@ -6,7 +6,7 @@ on:
     pull_request:
     workflow_dispatch:
     schedule:
-        # Montags mit dem dann neuesten Contao 5.7
+        # Montags mit den dann neuesten Fassungen von Contao 5.3 und 5.7
         - cron: '17 4 * * 1'
 
 permissions:
@@ -18,15 +18,20 @@ concurrency:
 
 jobs:
     contao:
-        name: Contao (${{ matrix.variant }})
+        name: Contao ${{ matrix.contao }} (${{ matrix.variant }})
         runs-on: ubuntu-latest
         timeout-minutes: 45
         strategy:
             fail-fast: false
             matrix:
                 include:
-                    - { variant: full, tests: tests/test_mcp.py }
-                    - { variant: minimal, tests: tests/test_minimal.py }
+                    - { contao: '5.7', php: '8.4', variant: full, tests: tests/test_mcp.py tests/test_rights.py }
+                    - { contao: '5.7', php: '8.4', variant: minimal, tests: tests/test_minimal.py }
+                    - { contao: '5.3', php: '8.2', variant: full, tests: tests/test_mcp.py tests/test_rights.py }
+                    - { contao: '5.3', php: '8.2', variant: minimal, tests: tests/test_minimal.py }
+        env:
+            CONTAO: ${{ matrix.contao }}
+            PHP: ${{ matrix.php }}
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
@@ -35,7 +40,7 @@ jobs:
               run: |
                   bash scripts/build-zip.sh 0.0.1
                   bash tests/mcp-docker/start.sh ${{ matrix.variant }} dist/contao-claude-mcp-bundle-0.0.1.zip
-                  docker exec -w /var/www/html cmcp-web composer show contao/core-bundle | grep versions | tee -a "$GITHUB_STEP_SUMMARY"
+                  docker exec -w /var/www/html cmcp8099-web composer show contao/core-bundle | grep versions | tee -a "$GITHUB_STEP_SUMMARY"
             - name: Tests
               run: |
                   python3 -m venv /tmp/venv
@@ -44,5 +49,5 @@ jobs:
             - name: Protokoll bei Fehlern
               if: failure()
               run: |
-                  docker logs --tail 50 cmcp-web || true
-                  docker exec -w /var/www/html cmcp-web sh -c 'tail -n 50 var/logs/*.log' || true
+                  docker logs --tail 50 cmcp8099-web || true
+                  docker exec -w /var/www/html cmcp8099-web sh -c 'tail -n 50 var/logs/*.log' || true

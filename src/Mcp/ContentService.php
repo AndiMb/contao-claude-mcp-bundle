@@ -6,6 +6,8 @@ namespace AndiMb\ContaoClaudeMcpBundle\Mcp;
 
 use Contao\BackendUser;
 use Contao\Controller;
+use Contao\CoreBundle\Csrf\ContaoCsrfTokenManager;
+use Contao\CoreBundle\Exception\AccessDeniedException;
 use Contao\CoreBundle\Exception\ResponseException;
 use Contao\CoreBundle\Framework\ContaoFramework;
 use Contao\CoreBundle\Routing\ContentUrlGenerator;
@@ -20,7 +22,6 @@ use Contao\Widget;
 use Doctrine\DBAL\Connection;
 use Symfony\Component\DependencyInjection\Attribute\Autowire;
 use Symfony\Component\HttpFoundation\Request;
-use Symfony\Component\HttpFoundation\RequestStack;
 use Symfony\Component\HttpFoundation\Session\Attribute\AttributeBag;
 use Symfony\Component\HttpFoundation\Session\Session;
 use Symfony\Component\HttpFoundation\Session\Storage\MockArraySessionStorage;
@@ -40,10 +41,13 @@ final class ContentService
     private BackendUser|null $user = null;
     private string $locale = 'en';
 
+    /** @var array<string, array<int, bool>> */
+    private array $allowedByCallbacks = [];
+
     public function __construct(
         private readonly ContaoFramework $framework,
         private readonly Connection $db,
-        private readonly RequestStack $requestStack,
+        private readonly ContaoCsrfTokenManager $csrf,
         private readonly TokenStorageInterface $tokenStorage,
         #[Autowire(service: 'contao.security.backend_user_provider')]
         private readonly UserProviderInterface $userProvider,
@@ -56,13 +60,15 @@ final class ContentService
         #[Autowire('%contao.preview_script%')]
         private readonly string $previewScript,
         private readonly Config $config,
+        private readonly Access $access,
+        private readonly References $references,
     ) {
     }
 
-    /** Meldet den Benutzer für diese eine Anfrage an. Prüft jedes Mal, ob er noch aktiv und Administrator ist. */
+    /** Meldet den Benutzer für diese eine Anfrage an. Prüft jedes Mal, ob er noch aktiv ist und Claude nutzen darf. */
     public function login(int $userId, string $credentials): void
     {
-        $user = $this->activeAdmin($userId, $credentials);
+        $user = $this->activeUser($userId, $credentials);
 
         // Im Versionsverlauf und Protokoll ist damit erkennbar, was über Claude geändert wurde.
         $user->username .= ' (Claude)';
@@ -83,8 +89,8 @@ final class ContentService
         });
     }
 
-    /** Konto noch aktiv, Administrator und mit unverändertem Passwort und zweitem Faktor? */
-    public function activeAdmin(int $userId, string $credentials): BackendUser
+    /** Konto noch aktiv, für Claude freigegeben und mit unverändertem Passwort und zweitem Faktor? */
+    public function activeUser(int $userId, string $credentials): BackendUser
     {
         $this->framework->initialize();
         $denied = 'Der Benutzer darf den Claude-Zugang nicht mehr nutzen. Bitte neu verbinden.';
@@ -97,7 +103,7 @@ final class ContentService
             throw new ToolError($denied);
         }
 
-        if (!$user instanceof BackendUser || !$user->isAdmin || ($this->config->require2fa && !$user->useTwoFactor) || !hash_equals($this->config->credentials($user), $credentials)) {
+        if (!$user instanceof BackendUser || !$this->access->allows($user, 'connect') || ($this->config->require2fa && !$user->useTwoFactor) || !hash_equals($this->config->credentials($user), $credentials)) {
             throw new ToolError($denied);
         }
 
@@ -113,16 +119,36 @@ final class ContentService
 
     public function overview(): array
     {
-        $children = static fn (array $rows): array => array_map(static fn ($r) => array_filter($r, static fn ($v) => null !== $v && '' !== $v), $rows);
+        $types = Schema::types();
+        $count = fn (string $type, string $child): array => !isset($types[$type]) ? [] : array_map(fn ($r) => [
+            'id' => (int) $r['id'], 'title' => $r['title'], 'anzahl' => (int) $this->db->fetchOne("SELECT COUNT(*) FROM {$types[$child]['table']} WHERE pid=?", [$r['id']]),
+        ], $this->readable($type));
+        $names = fn (string $type, string $field = 'title', string $where = ''): array => !isset($types[$type]) ? [] : array_map(static fn ($r) => ['id' => (int) $r['id'], $field => $r[$field]], $this->readable($type, $where));
         $overview = [
-            'startpunkte' => $children($this->db->fetchAllAssociative("SELECT id, title, language, dns AS domain, urlPrefix, published FROM tl_page WHERE pid=0 ORDER BY sorting")),
-            'nachrichtenarchive' => !isset(Schema::types()['news']) ? [] : $this->db->fetchAllAssociative('SELECT a.id, a.title, COUNT(n.id) AS anzahl FROM tl_news_archive a LEFT JOIN tl_news n ON n.pid=a.id GROUP BY a.id, a.title ORDER BY a.title'),
-            'kalender' => !isset(Schema::types()['event']) ? [] : $this->db->fetchAllAssociative('SELECT c.id, c.title, COUNT(e.id) AS anzahl FROM tl_calendar c LEFT JOIN tl_calendar_events e ON e.pid=c.id GROUP BY c.id, c.title ORDER BY c.title'),
-            'formulare' => $this->db->fetchAllAssociative('SELECT id, title FROM tl_form ORDER BY title'),
-            'benachrichtigungen' => !isset(Schema::types()['notification']) ? [] : $this->db->fetchAllAssociative("SELECT id, title FROM tl_nc_notification WHERE type='core_form' ORDER BY title"),
-            'themes' => $this->db->fetchAllAssociative('SELECT id, name FROM tl_theme ORDER BY name'),
-            'typen' => array_map(static fn ($d) => $d['label'], Schema::types()),
+            'startpunkte' => array_map(static fn ($r) => array_filter(['id' => (int) $r['id'], 'title' => $r['title'], 'language' => $r['language'], 'domain' => $r['dns'], 'urlPrefix' => $r['urlPrefix'], 'published' => (int) $r['published']], static fn ($v) => null !== $v && '' !== $v), $this->readable('page', 'pid=0')),
+            'nachrichtenarchive' => $count('news_archive', 'news'),
+            'kalender' => $count('calendar', 'event'),
+            'faq_kategorien' => $count('faq_category', 'faq'),
+            'newsletter' => !isset($types['newsletter_channel']) ? [] : array_map(fn ($r) => ['id' => (int) $r['id'], 'title' => $r['title'], ...$this->subscribers((int) $r['id'])], $this->readable('newsletter_channel')),
+            'formulare' => $names('form'),
+            'benachrichtigungen' => $names('notification', 'title', "type='core_form'"),
+            'themes' => $names('theme', 'name'),
+            'typen' => array_map(static fn ($d) => $d['label'], $types),
+            'zugang' => [
+                'benutzer' => $this->db->fetchOne('SELECT username FROM tl_user WHERE id=?', [$this->userId()]),
+                'administrator' => $this->access->isAdmin(),
+                'darf' => array_values(array_filter(Access::RIGHTS, $this->access->can(...))),
+            ],
         ];
+
+        if (!$this->access->isAdmin()) {
+            $mounts = array_filter(array_map(intval(...), (array) $this->user->pagemounts));
+            $overview['zugang'] += [
+                'seiten' => $mounts ? $this->db->fetchAllAssociative('SELECT id, title, type FROM tl_page WHERE id IN ('.implode(',', $mounts).') ORDER BY sorting') : [],
+                'ordner' => array_values((array) $this->user->filemounts),
+                'hinweis' => 'Es gelten die Contao-Rechte dieses Benutzers. Was fehlt, ist für ihn nicht freigegeben.',
+            ];
+        }
 
         // Contao speichert manche Zeichen kodiert, z. B. Klammern
         array_walk_recursive($overview, static function (&$v): void {
@@ -132,14 +158,103 @@ final class ContentService
         return $overview;
     }
 
-    public function list(string $type, int|null $parent, string|null $parentType, int $limit, int $offset): array
+    /** Alle Einträge eines Typs, die der Benutzer sehen darf. */
+    private function readable(string $type, string $where = ''): array
+    {
+        $def = Schema::type($type);
+        $rows = $this->db->fetchAllAssociative("SELECT * FROM {$def['table']} WHERE tstamp>0".($where ? " AND $where" : '').' ORDER BY '.($def['sorted'] ? 'sorting, id' : $def['title'].', id'));
+
+        return array_values(array_filter($rows, fn ($row) => $this->canRead($type, $row)));
+    }
+
+    /** Nur Zahlen. Die Adressen der Empfänger sind über Claude nicht erreichbar. */
+    private function subscribers(int $channel): array
+    {
+        $active = (int) $this->db->fetchOne('SELECT COUNT(*) FROM tl_newsletter_recipients WHERE pid=? AND active=1', [$channel]);
+
+        return ['abonnenten_aktiv' => $active, 'abonnenten_inaktiv' => (int) $this->db->fetchOne('SELECT COUNT(*) FROM tl_newsletter_recipients WHERE pid=?', [$channel]) - $active];
+    }
+
+    /**
+     * Darf der Benutzer diesen Eintrag sehen? Die Contao-Bundles entscheiden das über Voter. Viele andere Erweiterungen
+     * prüfen in einem onload_callback, der beim Öffnen des Eintrags läuft.
+     */
+    public function canRead(string $type, array $row): bool
+    {
+        $def = Schema::type($type);
+        $parentType = null;
+
+        if ('content' === $type) {
+            // Elemente gehören zu ihrem Elterneintrag. Ist dessen Tabelle nicht freigegeben, gilt das auch für sie, sogar für Administratoren.
+            $parentType = Schema::byTable($row['ptable'] ?: 'tl_article');
+
+            if (null === $parentType) {
+                return false;
+            }
+        } elseif (($def['extension'] ?? false) && $def['parents'] && !$def['tree']) {
+            // Die Rechte hängen meist am übergeordneten Eintrag, z. B. an der Sammlung oder am Archiv
+            $parentType = $def['parents'][0];
+        }
+
+        if ($this->access->isAdmin()) {
+            return true;
+        }
+
+        if (!$this->access->read($def['table'], $row)) {
+            return false;
+        }
+
+        if (null !== $parentType && (int) ($row['pid'] ?? 0) > 0) {
+            $above = $this->db->fetchAssociative('SELECT * FROM '.Schema::type($parentType)['table'].' WHERE id=?', [$row['pid']]);
+
+            if (!$above || !$this->canRead($parentType, $above)) {
+                return false;
+            }
+        }
+
+        if (!($def['extension'] ?? false)) {
+            return true;
+        }
+
+        return $this->allowedByCallbacks[$def['table']][$row['id']] ??= (function () use ($def, $row): bool {
+            try {
+                return $this->inBackend(['do' => $def['do'], 'table' => $def['table'], 'act' => 'show', 'id' => (int) $row['id']], [], function () use ($def, $row): bool {
+                    $this->load($def['table']);
+                    new McpTable($def['table']);
+                    $root = $GLOBALS['TL_DCA'][$def['table']]['list']['sorting']['root'] ?? null;
+
+                    if (!\is_array($root)) {
+                        return true;
+                    }
+
+                    // In Bäumen gilt eine Freigabe auch für alles darunter
+                    $root = array_map(intval(...), $root);
+                    $id = (int) $row['id'];
+
+                    for ($i = 0; $id > 0 && $i < 50; ++$i) {
+                        if (\in_array($id, $root, true)) {
+                            return true;
+                        }
+
+                        $id = $def['tree'] ? (int) $this->db->fetchOne("SELECT pid FROM {$def['table']} WHERE id=?", [$id]) : 0;
+                    }
+
+                    return false;
+                });
+            } catch (ToolError|ResponseException) {
+                return false;
+            }
+        })();
+    }
+
+    public function list(string $type, int|null $parent, string|null $parentType, int $limit, int $offset, bool|null $published = null, array $filter = [], string|null $sort = null): array
     {
         $def = Schema::type($type);
         $where = ['tstamp>0'];
         $params = [];
 
         if ($def['parents']) {
-            if (null === $parent && !('page' === $type)) {
+            if (null === $parent && !($def['tree'] ?? false)) {
                 throw new ToolError(\sprintf('Für %s bitte parent_id angeben (%s).', $def['label'], implode(' oder ', $def['parents'])));
             }
 
@@ -152,16 +267,133 @@ final class ContentService
             }
         }
 
+        if ($parent && $def['parents']) {
+            $this->row('content' === $type ? $parentType : $def['parents'][0], $parent);
+        }
+
+        if (null !== $published) {
+            if (!$def['live']) {
+                throw new ToolError($def['label'].' kennt kein Veröffentlichen.');
+            }
+
+            $where[] = $this->isTrue(ltrim($def['live'], '!'), $published !== str_starts_with($def['live'], '!'));
+        }
+
+        foreach ($filter as $field => $value) {
+            $where[] = $this->condition($def['table'], (string) $field, $value, $params);
+        }
+
         $where = implode(' AND ', $where);
-        $order = match ($type) {
+        $order = null !== $sort ? $this->column($def['table'], ltrim($sort, '-')).(str_starts_with($sort, '-') ? ' DESC' : '').', id' : match ($type) {
             'news' => 'date DESC, id DESC',
             'event' => 'startTime DESC, id DESC',
             default => $def['sorted'] ? 'sorting, id' : $def['title'].', id',
         };
+
+        if (!$this->access->isAdmin()) {
+            return $this->listReadable($type, "SELECT * FROM {$def['table']} WHERE $where ORDER BY $order", $params, min(100, max(1, $limit)), max(0, $offset));
+        }
+
         $total = (int) $this->db->fetchOne("SELECT COUNT(*) FROM {$def['table']} WHERE $where", $params);
         $rows = $this->db->fetchAllAssociative("SELECT * FROM {$def['table']} WHERE $where ORDER BY $order LIMIT ".min(100, max(1, $limit)).' OFFSET '.max(0, $offset), $params);
 
         return ['anzahl_gesamt' => $total, 'eintraege' => array_map(fn ($r) => $this->summary($type, $r), $rows)];
+    }
+
+    /** Spaltenname für Filter und Sortierung. Nur Felder, die Claude auch lesen darf. */
+    private function column(string $table, string $field): string
+    {
+        $dca = $this->inBackend(['do' => '', 'table' => $table], [], function () use ($table, $field): array|null {
+            $this->load($table);
+
+            return Schema::isBlocked($table, $field) ? null : $GLOBALS['TL_DCA'][$table]['fields'][$field] ?? null;
+        });
+
+        if (!isset($dca['sql'])) {
+            throw new ToolError($field.': Danach lässt sich hier nicht filtern oder sortieren.');
+        }
+
+        return $this->db->quoteIdentifier($field);
+    }
+
+    private function isTrue(string $field, bool $yes): string
+    {
+        $column = $this->db->quoteIdentifier($field);
+
+        return $yes ? "$column='1'" : "COALESCE($column,'')!='1'";
+    }
+
+    private function condition(string $table, string $field, mixed $value, array &$params): string
+    {
+        $column = $this->column($table, $field);
+
+        if (\is_bool($value)) {
+            return $this->isTrue($field, $value);
+        }
+
+        // Ein Tag umfasst alle Uhrzeiten, denn z. B. Nachrichten speichern beides zusammen
+        if (\is_string($value) && 'date' === ($GLOBALS['TL_DCA'][$table]['fields'][$field]['eval']['rgxp'] ?? null)) {
+            $value = ['from' => $value, 'to' => $value];
+        }
+
+        if (\is_scalar($value)) {
+            $params[] = $this->stored($table, $field, $value);
+
+            return "$column=?";
+        }
+
+        if (!\is_array($value) || !$value || array_diff(array_keys($value), ['contains', 'from', 'to']) || array_filter($value, static fn ($v) => !\is_scalar($v) || \is_bool($v))) {
+            throw new ToolError($field.': Erlaubt sind ein Wert, {"contains": …} oder {"from": …, "to": …}.');
+        }
+
+        $parts = [];
+
+        foreach ($value as $kind => $v) {
+            $params[] = 'contains' === $kind ? '%'.addcslashes((string) $v, '%_\\').'%' : $this->stored($table, $field, $v, 'to' === $kind);
+            $parts[] = $column.['contains' => ' LIKE ?', 'from' => '>=?', 'to' => '<=?'][$kind];
+        }
+
+        return implode(' AND ', $parts);
+    }
+
+    /** Datumsangaben liegen in der Datenbank als Zeitstempel. */
+    private function stored(string $table, string $field, mixed $value, bool $endOfDay = false): mixed
+    {
+        $rgxp = $GLOBALS['TL_DCA'][$table]['fields'][$field]['eval']['rgxp'] ?? null;
+        $format = ['date' => 'Y-m-d', 'datim' => 'Y-m-d H:i'][$rgxp] ?? null;
+
+        if (!$format) {
+            return $value;
+        }
+
+        $date = \DateTimeImmutable::createFromFormat('!'.$format, (string) $value);
+
+        if (!$date || $date->format($format) !== (string) $value) {
+            throw new ToolError(\sprintf('%s: Bitte als %s angeben.', $field, 'date' === $rgxp ? 'JJJJ-MM-TT' : 'JJJJ-MM-TT HH:MM'));
+        }
+
+        return ($endOfDay && 'date' === $rgxp ? $date->setTime(23, 59, 59) : $date)->getTimestamp();
+    }
+
+    /** Wie list(), überspringt aber, was der Benutzer in Contao nicht sieht. */
+    private function listReadable(string $type, string $sql, array $params, int $limit, int $offset): array
+    {
+        $out = [];
+        $seen = 0;
+
+        foreach ($this->db->iterateAssociative($sql, $params) as $row) {
+            if (!$this->canRead($type, $row) || $seen++ < $offset) {
+                continue;
+            }
+
+            if (\count($out) === $limit) {
+                return ['weitere' => true, 'eintraege' => $out];
+            }
+
+            $out[] = $this->summary($type, $row);
+        }
+
+        return ['weitere' => false, 'eintraege' => $out];
     }
 
     public function search(string $query, array $types, int $limit): array
@@ -176,12 +408,13 @@ final class ContentService
             'page' => ['title', 'alias', 'pageTitle', 'description'], 'article' => ['title', 'alias', 'teaser'],
             'content' => ['headline', 'text', 'html', 'alt', 'caption', 'linkTitle', 'url', 'rsce_data'], 'news' => ['headline', 'alias', 'teaser', 'subheadline'],
             'event' => ['title', 'alias', 'teaser', 'location', 'address'], 'form' => ['title'], 'form_field' => ['label', 'name', 'text'], 'module' => ['name', 'headline', 'rsce_data'],
+            'faq' => ['question', 'alias', 'answer'], 'newsletter' => ['subject', 'content', 'text'],
         ];
         $out = [];
 
-        foreach ($types ?: array_intersect(['page', 'article', 'content', 'news', 'event'], array_keys(Schema::types())) as $type) {
+        foreach ($types ?: array_intersect(['page', 'article', 'content', 'news', 'event', 'faq'], array_keys(Schema::types())) as $type) {
             $def = Schema::type($type);
-            $columns = array_intersect($fields[$type] ?? [$def['title']], array_keys($this->db->createSchemaManager()->listTableColumns($def['table'])) ?: []);
+            $columns = array_intersect($fields[$type] ?? $this->textFields($def), array_keys($this->db->createSchemaManager()->listTableColumns($def['table'])) ?: []);
             $columns = $columns ?: [$def['title']];
             $and = $params = [];
 
@@ -200,12 +433,34 @@ final class ContentService
                 $and[] = '('.implode(' OR ', $or).')';
             }
 
-            foreach ($this->db->fetchAllAssociative("SELECT * FROM {$def['table']} WHERE tstamp>0 AND ".implode(' AND ', $and).' ORDER BY id DESC LIMIT '.min(50, max(1, $limit)), $params) as $row) {
+            $left = min(50, max(1, $limit));
+
+            foreach ($this->db->iterateAssociative("SELECT * FROM {$def['table']} WHERE tstamp>0 AND ".implode(' AND ', $and).' ORDER BY id DESC', $params) as $row) {
+                if (!$this->canRead($type, $row)) {
+                    continue;
+                }
+
                 $out[] = ['type' => $type] + $this->summary($type, $row) + ['ort' => $this->trail($def['table'], $row)];
+
+                if (0 === --$left) {
+                    break;
+                }
             }
         }
 
         return $out;
+    }
+
+    /** Durchsuchbare Textfelder einer Erweiterungstabelle. */
+    private function textFields(array $def): array
+    {
+        if (!($def['extension'] ?? false)) {
+            return [$def['title']];
+        }
+
+        $fields = $GLOBALS['TL_DCA'][$def['table']]['fields'] ?? [];
+
+        return array_keys(array_filter($fields, static fn ($dca, $field) => !Schema::isBlocked($def['table'], $field) && \in_array($dca['inputType'], ['text', 'textarea'], true), ARRAY_FILTER_USE_BOTH)) ?: [$def['title']];
     }
 
     public function get(string $type, int $id): array
@@ -225,6 +480,7 @@ final class ContentService
         $result['felder'] = $this->readFields($type, $id);
         $other = $this->otherFields($type, $id);
         $other && $result['nur_im_backend'] = $other;
+        'newsletter_channel' === $type && $result += $this->subscribers($id);
         $children = [];
 
         foreach (Schema::types() as $child => $childDef) {
@@ -235,7 +491,7 @@ final class ContentService
             $sql = "SELECT * FROM {$childDef['table']} WHERE pid=? AND tstamp>0".('content' === $child ? ' AND ptable='.$this->db->quote($def['table']) : '');
             $rows = $this->db->fetchAllAssociative($sql.' ORDER BY '.($childDef['sorted'] ? 'sorting' : 'id DESC').' LIMIT 60', [$id]);
 
-            if ($rows) {
+            if ($rows = array_values(array_filter($rows, fn ($r) => $this->canRead($child, $r)))) {
                 $children[$child] = array_map(fn ($r) => $this->summary($child, $r), $rows);
             }
         }
@@ -382,7 +638,9 @@ final class ContentService
 
     public function trash(): array
     {
-        $rows = $this->db->fetchAllAssociative('SELECT u.id, u.tstamp, u.fromTable, u.affectedRows, u.data, b.username FROM tl_undo u LEFT JOIN tl_user b ON b.id=u.pid ORDER BY u.id DESC LIMIT 30');
+        // Wie im Backend: Administratoren sehen alles, alle anderen nur, was sie selbst gelöscht haben
+        $own = $this->access->isAdmin() ? '' : ' WHERE u.pid='.$this->userId();
+        $rows = $this->db->fetchAllAssociative("SELECT u.id, u.tstamp, u.fromTable, u.affectedRows, u.data, b.username FROM tl_undo u LEFT JOIN tl_user b ON b.id=u.pid$own ORDER BY u.id DESC LIMIT 30");
         $out = [];
 
         foreach ($rows as $row) {
@@ -414,11 +672,13 @@ final class ContentService
             }
         } catch (\Throwable $e) {
             $this->rollBack();
+            $this->access->refresh();
 
             throw $e;
         }
 
         $this->rollBack();
+        $this->access->refresh();
 
         return $result;
     }
@@ -437,17 +697,82 @@ final class ContentService
         $this->save($type, $id, $fields, true);
 
         // Inhaltselemente und Formularfelder sind in Contao von Anfang an sichtbar
-        if (str_starts_with((string) $def['live'], '!')) {
-            $this->setLive($type, $id, false);
+        $hidden = true;
+
+        if ($def['live'] && $this->isLive($def, $this->row($type, $id))) {
+            $hidden = $this->hideNew($type, $id);
         }
 
-        return $this->get($type, $id);
+        return $this->get($type, $id) + ($hidden ? [] : ['hinweis' => 'Der Eintrag erscheint, sobald der übergeordnete Eintrag veröffentlicht ist. Zum einzelnen Ausblenden fehlt diesem Benutzer in Contao das Recht.']);
+    }
+
+    /**
+     * Blendet Neues aus. Fehlt dem Benutzer das Recht auf das Feld, genügt es, wenn ein übergeordneter Eintrag
+     * unveröffentlicht ist. Sonst wird nichts angelegt, denn es wäre sofort öffentlich.
+     */
+    private function hideNew(string $type, int $id): bool
+    {
+        $def = Schema::type($type);
+        $field = ltrim((string) $def['live'], '!');
+
+        if ($this->inBackend($this->query($type, $id, 'edit'), [], function () use ($def, $field): bool {
+            $this->load($def['table']);
+
+            return $this->access->field($def['table'], $field);
+        })) {
+            $this->setLive($type, $id, false);
+
+            return true;
+        }
+
+        if ($this->hasHiddenParent($def['table'], $this->row($type, $id))) {
+            return false;
+        }
+
+        throw new ToolError('Der Eintrag wäre sofort öffentlich, denn zum Ausblenden fehlt deinem Contao-Zugang das Recht. Es wurde nichts angelegt.');
+    }
+
+    /** Selbst eingeschaltet und nicht durch einen übergeordneten Eintrag verborgen. */
+    private function isPublic(string $type, int $id): bool
+    {
+        $def = Schema::type($type);
+        $row = $this->row($type, $id);
+
+        return (!$def['live'] || $this->isLive($def, $row)) && !$this->hasHiddenParent($def['table'], $row);
+    }
+
+    private function hasHiddenParent(string $table, array $row): bool
+    {
+        for ($i = 0; $i < 12 && ($row['pid'] ?? 0); ++$i) {
+            $table = 'tl_content' === $table ? ($row['ptable'] ?: 'tl_article') : (($p = Schema::types()[Schema::byTable($table)]['parents'][0] ?? null) ? Schema::types()[$p]['table'] ?? '' : '');
+            $type = '' !== $table ? Schema::byTable($table) : null;
+
+            if (!$type || !$row = $this->db->fetchAssociative("SELECT * FROM $table WHERE id=?", [$row['pid']])) {
+                return false;
+            }
+
+            if (Schema::type($type)['live'] && !$this->isLive(Schema::type($type), $row)) {
+                return true;
+            }
+
+            // Unterseiten einer unveröffentlichten Seite sind trotzdem erreichbar
+            if ('tl_page' === $table) {
+                return false;
+            }
+        }
+
+        return false;
     }
 
     public function update(string $type, int $id, array $fields): array
     {
         $def = $this->assertWritable($type);
         $this->rejectLiveFields($def, $fields);
+
+        // Ein Anzeigezeitraum macht Sichtbares unsichtbar und umgekehrt
+        if (array_intersect(['start', 'stop'], array_keys($fields)) && !$this->access->can('publish') && $this->isPublic($type, $id)) {
+            throw new ToolError('Den Anzeigezeitraum sichtbarer Einträge darf nur ändern, wer das Recht „Veröffentlichen“ hat.');
+        }
 
         if (!$fields) {
             throw new ToolError('Keine Felder angegeben.');
@@ -499,7 +824,13 @@ final class ContentService
         $this->assertRecord($type, $id);
         $before = $this->trail($def['table'], $this->row($type, $id));
         $protection = $this->protection($def['table'], $this->row($type, $id));
+        $public = $this->isPublic($type, $id);
         $this->position($type, $id, 'cut', $parent, $parentType, $after);
+
+        if (!$this->access->can('publish') && $public !== $this->isPublic($type, $id)) {
+            throw new ToolError('Damit würde der Eintrag sichtbar oder unsichtbar. Das darf nur, wer das Recht „Veröffentlichen“ hat.');
+        }
+
         $this->assertSameProtection($protection, $type, $id);
 
         return ['vorher' => $before, 'nachher' => $this->trail($def['table'], $this->row($type, $id)), 'reihenfolge' => $this->siblings($type, $id)];
@@ -520,7 +851,7 @@ final class ContentService
         $this->assertSameProtection($protection, $type, $new);
 
         if ($def['live'] && $this->isLive($def, $this->row($type, $new))) {
-            $this->setLive($type, $new, false);
+            $this->hideNew($type, $new);
         }
 
         return $this->get($type, $new);
@@ -535,14 +866,16 @@ final class ContentService
             throw new ToolError($def['label'].' ist noch sichtbar. Zum Schutz bitte erst mit set_published ausblenden, dann löschen.');
         }
 
-        if ('page' === $type && $this->db->fetchOne('SELECT COUNT(*) FROM tl_page WHERE pid=?', [$id])) {
-            throw new ToolError('Die Seite hat Unterseiten. Diese bitte zuerst einzeln verschieben oder löschen.');
+        if (($def['tree'] ?? false) && $this->db->fetchOne("SELECT COUNT(*) FROM {$def['table']} WHERE pid=?", [$id])) {
+            throw new ToolError('Der Eintrag hat Unterseiten oder Untereinträge. Diese bitte zuerst einzeln verschieben oder löschen.');
         }
 
+        $uses = $this->references->to($type, $row);
         $this->inBackend($this->query($type, $id, 'delete'), [], fn () => $this->editor($type, $id)->delete(true));
         $undo = $this->db->fetchAssociative('SELECT id, affectedRows FROM tl_undo WHERE fromTable=? ORDER BY id DESC LIMIT 1', [$def['table']]);
 
-        return ['geloescht' => $this->title($type, $row), 'datensaetze' => (int) $undo['affectedRows'], 'papierkorb_id' => (int) $undo['id']];
+        return ['geloescht' => $this->title($type, $row), 'datensaetze' => (int) $undo['affectedRows'], 'papierkorb_id' => (int) $undo['id']]
+            + ($uses ? ['achtung' => ['text' => 'Darauf wird noch verwiesen. Diese Stellen laufen nach dem Löschen ins Leere:', 'stellen' => $uses]] : []);
     }
 
     public function restoreVersion(string $type, int $id, int $version): array
@@ -561,8 +894,19 @@ final class ContentService
         $old = StringUtil::deserialize($data, true);
         $row = $this->row($type, $id);
 
+        foreach (['start', 'stop'] as $field) {
+            if (\array_key_exists($field, $row) && (string) ($old[$field] ?? '') !== (string) $row[$field] && !$this->access->can('publish') && $this->isPublic($type, $id)) {
+                throw new ToolError('Diese Fassung ändert den Anzeigezeitraum. Das darf nur, wer das Recht „Veröffentlichen“ hat.');
+            }
+        }
+
         $this->inBackend($this->query($type, $id, 'edit'), [], function () use ($def, $old, $row): void {
             $this->load($def['table']);
+
+            if (!$this->access->update($def['table'], $row)) {
+                throw new ToolError('Diesen Eintrag darf dein Contao-Zugang nicht bearbeiten.');
+            }
+
             \array_key_exists('rsce_data', $row) && ThemeElement::assertRestorable($def['table'], $old, $row);
 
             foreach ($old as $field => $value) {
@@ -618,6 +962,10 @@ final class ContentService
 
         $def = $this->assertCan($type, 'delete');
 
+        if (!$this->access->module('undo') || !$this->access->read('tl_undo', $undo)) {
+            throw new ToolError('Diesen Eintrag im Papierkorb darf dein Contao-Zugang nicht wiederherstellen.');
+        }
+
         $data = StringUtil::deserialize($undo['data'], true);
         $id = (int) ($data[$undo['fromTable']][0]['id'] ?? 0);
 
@@ -669,6 +1017,12 @@ final class ContentService
 
         $parts = parse_url($url);
         $origin = $parts['scheme'].'://'.$parts['host'].(isset($parts['port']) ? ':'.$parts['port'] : '');
+
+        // Öffentliche Vorschaulinks sind in Contao ein eigenes Backend-Modul. Ohne dieses Recht gibt es die Vorschau hinter der Anmeldung.
+        if (!$this->access->module('preview_link')) {
+            return ['vorschau' => $origin.$this->previewScript.($parts['path'] ?? '/'), 'hinweis' => 'Nur mit Anmeldung im Contao-Backend sichtbar. Für einen Link zum Weitergeben fehlt diesem Benutzer das Recht „Vorschau-Links“.'];
+        }
+
         $this->db->insert('tl_preview_link', [
             'tstamp' => time(), 'url' => $origin.$this->previewScript.($parts['path'] ?? '/'), 'showUnpublished' => 1, 'restrictToUrl' => 1,
             'createdAt' => time(), 'expiresAt' => time() + 86400, 'published' => 1, 'createdBy' => $this->userId(),
@@ -744,11 +1098,15 @@ final class ContentService
         $table = $def['table'];
         $ptable = $def['parents'] ? $this->parentTable($type, $parentType) : null;
 
-        if ($ptable && $parent > 0 && !$this->db->fetchOne("SELECT id FROM $ptable WHERE id=?", [$parent])) {
-            throw new ToolError('Das Ziel (parent_id '.$parent.') gibt es nicht.');
+        if ($ptable && $parent > 0) {
+            $above = $this->db->fetchAssociative("SELECT * FROM $ptable WHERE id=?", [$parent]);
+
+            if (!$above || !$this->canRead(Schema::byTable($ptable), $above)) {
+                throw new ToolError('Das Ziel (parent_id '.$parent.') gibt es nicht'.($this->access->isAdmin() ? '.' : ' oder dein Contao-Zugang darf es nicht sehen.'));
+            }
         }
 
-        if ($def['parents'] && 0 === $parent && 'page' !== $type) {
+        if ($def['parents'] && 0 === $parent && !($def['tree'] ?? false)) {
             throw new ToolError('parent_id fehlt.');
         }
 
@@ -779,6 +1137,7 @@ final class ContentService
             if ('cut' === $act) {
                 $dc->cut(true);
                 $dc->invalidateCacheTags();
+                $this->access->refresh();
 
                 return (int) $id;
             }
@@ -789,6 +1148,8 @@ final class ContentService
                 $this->swallow(static fn () => $dc->create());
                 $new = (int) (array_slice($bag->get('new_records')[$table] ?? [], -1)[0] ?? 0);
             }
+
+            $this->access->refresh();
 
             return $new ?: throw new ToolError('Anlegen ist fehlgeschlagen.');
         });
@@ -976,7 +1337,7 @@ final class ContentService
 
         if ('content' === $type) {
             $parent = Schema::byTable((string) $this->db->fetchOne('SELECT ptable FROM tl_content WHERE id=?', [$id]));
-            $do = $parent ? Schema::TYPES[$parent]['do'] : $do;
+            $do = $parent ? Schema::type($parent)['do'] : $do;
         }
 
         return ['do' => $do, 'table' => $def['table'], 'act' => $act, 'id' => $id];
@@ -985,18 +1346,18 @@ final class ContentService
     /** Simuliert eine Backend-Anfrage, ohne dass eine echte Sitzung oder ein Cookie entsteht. */
     private function inBackend(array $query, array $post, \Closure $fn): mixed
     {
-        $query = array_map(static fn ($v) => \is_int($v) ? (string) $v : $v, $query);
+        // Contao 5.3 verlangt beim Anlegen, Verschieben und Löschen sein Anfrage-Token auch in der Adresse
+        $query = array_map(static fn ($v) => \is_int($v) ? (string) $v : $v, $query) + ['rt' => $this->csrf->getDefaultTokenValue()];
         $request = Request::create($this->config->baseUrl().'/contao?'.http_build_query($query), 'POST', $post);
         $request->attributes->set('_scope', 'backend');
         $request->attributes->set('_route', 'contao_backend');
         $request->setSession($this->session);
         $request->setLocale($this->locale);
-        $this->requestStack->push($request);
 
         try {
-            return $fn();
-        } finally {
-            $this->requestStack->pop();
+            return $this->access->asMainRequest($request, $fn);
+        } catch (AccessDeniedException $e) {
+            throw new ToolError('Dafür fehlt deinem Contao-Zugang das Recht.', 0, $e);
         }
     }
 
@@ -1020,7 +1381,13 @@ final class ContentService
     {
         $def = Schema::type($type);
 
-        return $this->db->fetchAssociative("SELECT * FROM {$def['table']} WHERE id=?", [$id]) ?: throw new ToolError(\sprintf('%s %d gibt es nicht.', $def['label'], $id));
+        $row = $this->db->fetchAssociative("SELECT * FROM {$def['table']} WHERE id=?", [$id]);
+
+        if (!$row || !$this->canRead($type, $row)) {
+            throw new ToolError(\sprintf($this->access->isAdmin() ? '%s %d gibt es nicht.' : '%s %d gibt es nicht oder dein Contao-Zugang darf es nicht sehen.', $def['label'], $id));
+        }
+
+        return $row;
     }
 
     private function readFields(string $type, int $id): array
@@ -1177,14 +1544,14 @@ final class ContentService
             $table = match ($table) {
                 'tl_content' => $row['ptable'] ?: 'tl_article',
                 'tl_page', 'tl_article' => 'tl_page',
-                default => ($p = Schema::TYPES[Schema::byTable($table)]['parents'][0] ?? null) ? Schema::TYPES[$p]['table'] : '',
+                default => ($p = Schema::types()[Schema::byTable($table)]['parents'][0] ?? null) ? Schema::types()[$p]['table'] ?? '' : '',
             };
 
             if (!($type = Schema::byTable($table)) || !$row = $this->db->fetchAssociative("SELECT * FROM $table WHERE id=?", [$pid])) {
                 break;
             }
 
-            array_unshift($parts, \sprintf('%s „%s“ (%d)', Schema::TYPES[$type]['label'], $this->title($type, $row), $pid));
+            array_unshift($parts, \sprintf('%s „%s“ (%d)', Schema::type($type)['label'], $this->title($type, $row), $pid));
         }
 
         return implode(' > ', $parts);
@@ -1247,7 +1614,7 @@ final class ContentService
         $def = Schema::type($type);
 
         if ('content' === $type && !$parentType) {
-            throw new ToolError('Für Inhaltselemente bitte parent_type angeben: article, news, event oder content.');
+            throw new ToolError('Für Inhaltselemente bitte parent_type angeben: '.implode(', ', $def['parents']).'.');
         }
 
         $parentType ??= $def['parents'][0];
@@ -1263,13 +1630,21 @@ final class ContentService
     {
         $def = Schema::type($type);
 
-        if (!$def['parents'] || 'page' === $type) {
-            return 'page' === $type ? (int) $this->db->fetchOne("SELECT id FROM tl_page WHERE pid=0 ORDER BY sorting LIMIT 1") : 0;
+        if (!$def['parents'] || ($def['tree'] ?? false)) {
+            return 'page' === $type ? (int) ($this->readable('page', "type!='root'")[0]['id'] ?? $this->db->fetchOne('SELECT id FROM tl_page WHERE pid=0 ORDER BY sorting LIMIT 1')) : 0;
         }
 
         $parentType ??= $def['parents'][0];
 
-        return (int) $this->db->fetchOne('SELECT id FROM '.$this->parentTable($type, $parentType).' ORDER BY id LIMIT 1');
+        $this->parentTable($type, $parentType);
+
+        foreach ($this->db->iterateAssociative('SELECT * FROM '.Schema::type($parentType)['table'].' ORDER BY id LIMIT 500') as $row) {
+            if ($this->canRead($parentType, $row)) {
+                return (int) $row['id'];
+            }
+        }
+
+        throw new ToolError('Es gibt noch keinen passenden übergeordneten Eintrag, den du bearbeiten darfst. Bitte parent_id angeben.');
     }
 
     private function rejectLiveFields(array $def, array $fields): void

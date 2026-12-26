@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace AndiMb\ContaoClaudeMcpBundle\Mcp;
 
+use Contao\CoreBundle\Security\ContaoCorePermissions;
 use Contao\DC_Table;
 use Contao\Input;
 use Contao\System;
@@ -53,6 +54,21 @@ final class McpTable extends DC_Table
     public function visibleFields(): array
     {
         $fields = [];
+
+        // Contao 5.3 hat dafür noch keinen eigenen Dienst
+        if (!System::getContainer()->has('contao.data_container.palette_builder')) {
+            $security = System::getContainer()->get('security.helper');
+
+            foreach (preg_split('/[;,]/', (string) $this->getPalette()) as $field) {
+                $field = trim($field);
+
+                if (\is_array($GLOBALS['TL_DCA'][$this->strTable]['fields'][$field] ?? null) && (!self::isFieldExcluded($this->strTable, $field) || $security->isGranted(ContaoCorePermissions::USER_CAN_EDIT_FIELD_OF_TABLE, $this->strTable.'::'.$field))) {
+                    $fields[] = $field;
+                }
+            }
+
+            return array_values(array_unique($fields));
+        }
 
         foreach (System::getContainer()->get('contao.data_container.palette_builder')->getBoxes($this->getPalette(), $this->strTable) as $box) {
             foreach ($box['fields'] as $field) {

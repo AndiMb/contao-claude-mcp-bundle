@@ -8,3 +8,5 @@ contao_claude_mcp:
     form_tables: ["tl_test_*"]
     extra_types:
         tl_module: [faqlist]
+    tables: ['tl_rezept*']
+    test_keys: true

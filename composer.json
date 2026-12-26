@@ -15,25 +15,28 @@
         }
     ],
     "require": {
-        "php": "^8.3",
+        "php": "^8.2",
         "ext-fileinfo": "*",
         "ext-gd": "*",
         "composer-runtime-api": "^2.0",
-        "contao/core-bundle": "5.7.*",
+        "contao/core-bundle": "5.3.* || 5.7.*",
+        "enshrined/svg-sanitize": "^1.0",
         "doctrine/dbal": "^3.6 || ^4.0",
-        "symfony/http-client": "^7.0",
-        "symfony/rate-limiter": "^7.0"
+        "symfony/http-client": "^6.4 || ^7.0",
+        "symfony/rate-limiter": "^6.4 || ^7.0"
     },
     "require-dev": {
         "contao/manager-plugin": "^2.0"
     },
     "suggest": {
+        "contao/faq-bundle": "Häufige Fragen bearbeiten",
+        "contao/newsletter-bundle": "Newsletter vorbereiten",
         "contao/news-bundle": "Nachrichten bearbeiten",
         "contao/calendar-bundle": "Termine bearbeiten",
         "ext-exif": "Fotos richtig drehen"
     },
     "conflict": {
-        "contao/core-bundle": "<5.7.19",
+        "contao/core-bundle": "<5.3.56 || >=5.4 <5.7.19",
         "contao/manager-plugin": "<2.0 || >=3.0"
     },
     "autoload": {

@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 namespace AndiMb\ContaoClaudeMcpBundle\Mcp;
 
-use Contao\CoreBundle\Cache\CacheTagManager;
+use Contao\CoreBundle\Cache\EntityCacheTags;
+use Contao\Automator;
+use Contao\Controller;
 use Contao\CoreBundle\Framework\ContaoFramework;
+use Contao\CoreBundle\Security\ContaoCorePermissions;
 use Contao\Config;
 use Contao\Dbafs;
 use Contao\FilesModel;
@@ -15,6 +18,7 @@ use Contao\StringUtil;
 use Contao\Versions;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\ParameterType;
+use enshrined\svgSanitize\Sanitizer;
 use Symfony\Component\DependencyInjection\Attribute\Autowire;
 use Symfony\Component\Filesystem\Filesystem;
 use Symfony\Component\Filesystem\Path;
@@ -22,7 +26,7 @@ use Symfony\Component\Finder\Finder;
 use Symfony\Component\HttpClient\HttpClient;
 use Symfony\Component\HttpClient\NoPrivateNetworkHttpClient;
 
-/** Dateiverwaltung: nur Bilder und PDF, nur unterhalb von files/. Nichts wird überschrieben, Gelöschtes bleibt 30 Tage unter var/ liegen. */
+/** Dateiverwaltung: Bilder, PDF und übliche Dokumente, nur unterhalb von files/ und mit den Dateirechten des Benutzers. Nichts wird überschrieben, Gelöschtes bleibt 30 Tage unter var/ liegen. */
 final class FileService
 {
     public const MAX_BYTES = 20 * 1024 * 1024;
@@ -33,11 +37,20 @@ final class FileService
     private const TRASH_DAYS = 30;
 
     /** Hier darf ein Dateipfad stehen bleiben: Verlauf, Papierkorb, Protokoll, Suchindex. */
-    private const NO_REFERENCES = ['tl_files', 'tl_version', 'tl_undo', 'tl_log', 'tl_search', 'tl_search_index', 'tl_search_term', 'tl_crawl_queue', 'tl_claude_mcp'];
+    private const NO_REFERENCES = ['tl_files', 'tl_version', 'tl_undo', 'tl_log', 'tl_search', 'tl_search_index', 'tl_search_term', 'tl_crawl_queue', 'tl_claude_mcp', 'tl_claude_mcp_log'];
 
     private const TYPES = [
         'jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'png' => 'image/png', 'gif' => 'image/gif',
         'webp' => 'image/webp', 'avif' => 'image/avif', 'pdf' => 'application/pdf',
+    ];
+
+    /** Weitere Dateien, sofern Contao ihre Endung zum Hochladen erlaubt. Der Inhalt muss zur Endung passen. */
+    private const DOCUMENTS = [
+        'svg' => ['image/svg+xml', 'image/svg', 'text/xml', 'application/xml', 'text/plain'],
+        'mp3' => ['audio/mpeg'], 'm4a' => ['audio/mp4', 'audio/x-m4a', 'video/mp4'], 'ogg' => ['audio/ogg', 'video/ogg', 'application/ogg'], 'wav' => ['audio/wav', 'audio/x-wav', 'audio/vnd.wave'],
+        'mp4' => ['video/mp4'], 'webm' => ['video/webm'], 'vtt' => ['text/vtt', 'text/plain'],
+        'docx' => ['application/vnd.openxmlformats-officedocument.wordprocessingml.document'], 'xlsx' => ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+        'pptx' => ['application/vnd.openxmlformats-officedocument.presentationml.presentation'], 'odt' => ['application/vnd.oasis.opendocument.text'], 'ods' => ['application/vnd.oasis.opendocument.spreadsheet'],
     ];
 
     /** @var array<string, true> Cache-Schlagworte der Einträge, die eine verschobene Datei zeigen */
@@ -48,13 +61,19 @@ final class FileService
         private readonly Connection $db,
         #[Autowire('%kernel.project_dir%')]
         private readonly string $projectDir,
-        private readonly CacheTagManager $cacheTags,
+        private readonly EntityCacheTags $cacheTags,
+        private readonly Access $access,
     ) {
     }
 
     public function list(string $folder, string|null $search, int $limit): array
     {
         $folder = $this->path($folder ?: 'files');
+
+        if (!$this->access->module('files')) {
+            throw new ToolError('Die Dateiverwaltung ist für deinen Contao-Zugang nicht freigegeben.');
+        }
+
         $limit = min(200, max(1, $limit));
 
         if ($search) {
@@ -70,7 +89,7 @@ final class FileService
             );
         }
 
-        $rows = array_filter($rows, static fn ($r) => FileGuard::isAllowed($r['path']));
+        $rows = array_filter($rows, fn ($r) => FileGuard::isAllowed($r['path']) && ('folder' === $r['type'] ? $this->access->reaches($r['path']) : $this->access->path($r['path'])));
 
         return array_values(array_map(function ($r) {
             $out = ['path' => $r['path'], 'art' => 'folder' === $r['type'] ? 'Ordner' : 'Datei'];
@@ -89,6 +108,13 @@ final class FileService
     public function updateMeta(string $path, string $language, array $meta): array
     {
         $path = $this->path($path);
+        $this->access->file(ContaoCorePermissions::USER_CAN_RENAME_FILE, $path);
+        Controller::loadDataContainer('tl_files');
+
+        if (!$this->access->field('tl_files', 'meta')) {
+            throw new ToolError('Bildtexte darf dein Contao-Zugang nicht ändern.');
+        }
+
         $model = $this->model($path);
 
         if (!preg_match('/^[a-z]{2}(-[A-Z]{2})?$/D', $language)) {
@@ -131,7 +157,7 @@ final class FileService
     /** Prüft die Angaben, ohne die Adresse aufzurufen: Schon der Aufruf könnte Inhalte nach außen tragen. */
     public function checkImport(string $url, string $folder): array
     {
-        $folder = $this->target($folder);
+        $folder = $this->uploadTarget($folder);
 
         if (!str_starts_with($url, 'https://') || !($parts = parse_url($url)) || isset($parts['user'])) {
             throw new ToolError('Nur öffentliche https-Adressen sind erlaubt.');
@@ -182,17 +208,24 @@ final class FileService
     public function store(string $source, string $folder, string $name): array
     {
         $this->framework->initialize();
-        $folder = $this->target($folder);
+        $folder = $this->uploadTarget($folder);
         $mime = (new \finfo(FILEINFO_MIME_TYPE))->file($source) ?: '';
-        $extension = array_search($mime, self::TYPES, true);
+        $given = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+        $extension = \in_array($mime, self::DOCUMENTS[$given] ?? [], true) ? $given : array_search($mime, self::TYPES, true);
 
         if (!$extension || filesize($source) > self::MAX_BYTES) {
-            throw new ToolError('Erlaubt sind JPG, PNG, GIF, WebP, AVIF und PDF bis 20 MB.');
+            throw new ToolError('Erlaubt sind JPG, PNG, GIF, WebP, AVIF, SVG, PDF, Audio, Video und Office-Dokumente bis 20 MB. Inhalt und Endung müssen zusammenpassen.');
+        }
+
+        if (!\in_array($extension, StringUtil::trimsplit(',', strtolower((string) Config::get('uploadTypes'))), true)) {
+            throw new ToolError('Dateien mit der Endung '.$extension.' erlaubt Contao auf dieser Website nicht zum Hochladen.');
         }
 
         $contents = null;
 
-        if ('pdf' !== $extension) {
+        if ('svg' === $extension) {
+            $contents = $this->cleanSvg((string) file_get_contents($source));
+        } elseif (isset(self::TYPES[$extension]) && 'pdf' !== $extension) {
             $size = @getimagesize($source);
 
             if (!$size || $size[0] < 1 || $size[0] * $size[1] > self::MAX_PIXELS) {
@@ -243,9 +276,9 @@ final class FileService
             $this->folder($parent);
         }
 
-        if (!preg_match('/^[\p{L}\p{N}][\p{L}\p{N} _.-]{0,79}(?<![ .])$/Du', basename($path))) {
-            throw new ToolError('Ordnernamen bitte nur aus Buchstaben, Ziffern, Leerzeichen, Punkt, Binde- und Unterstrich, höchstens 80 Zeichen.');
-        }
+        $this->assertFolderName(basename($path));
+
+        $this->access->file(ContaoCorePermissions::USER_CAN_UPLOAD_FILES, $path);
 
         if (!@mkdir($this->projectDir.'/'.$path)) {
             throw new ToolError(file_exists($this->projectDir.'/'.$path) ? 'Den Ordner gibt es schon.' : 'Der Ordner konnte nicht angelegt werden.');
@@ -263,27 +296,77 @@ final class FileService
     public function checkMove(array $paths, string $folder): array
     {
         $folder = $this->target($folder);
-        $public = (new Folder($folder))->isUnprotected();
-        $uses = $this->uses($this->files($paths));
+        $moves = [];
+
+        foreach ($this->files($paths, true) as $path) {
+            $moves[$path] = $folder.'/'.basename($path);
+        }
+
+        return $this->checkRelocation($moves);
+    }
+
+    public function move(array $paths, string $folder): array
+    {
+        return $this->runRelocation($this->checkMove($paths, $folder));
+    }
+
+    /** Neuer Name am selben Ort. Die Endung einer Datei bleibt, denn sie muss zum Inhalt passen. */
+    public function checkRename(string $path, string $name): array
+    {
+        [$path] = $this->files([$path], true);
+
+        if (is_dir($this->projectDir.'/'.$path)) {
+            $this->assertFolderName($name);
+        } else {
+            $extension = pathinfo($path, PATHINFO_EXTENSION);
+            $name = preg_replace('/^id-(?=\d)/', '', StringUtil::generateAlias(preg_replace('/\.'.preg_quote($extension, '/').'$/i', '', $name)));
+
+            if ('' === $name) {
+                throw new ToolError('Bitte einen Dateinamen angeben.');
+            }
+
+            $name = mb_substr($name, 0, 80).'.'.$extension;
+        }
+
+        return $this->checkRelocation([$path => \dirname($path).'/'.$name]);
+    }
+
+    public function rename(string $path, string $name): array
+    {
+        return $this->runRelocation($this->checkRename($path, $name));
+    }
+
+    /** @param array<string, string> $moves alter Pfad => neuer Pfad */
+    private function checkRelocation(array $moves): array
+    {
+        $this->access->file(ContaoCorePermissions::USER_CAN_RENAME_FILE, ...array_keys($moves), ...array_values($moves));
+        $uses = $this->uses(array_keys($moves));
         $out = [];
         $taken = [];
 
         foreach ($uses as $path => $use) {
-            $to = $folder.'/'.basename($path);
+            $to = $this->path($moves[$path]);
+            $isFolder = is_dir($this->projectDir.'/'.$path);
 
             if ($use['pfad']) {
-                throw new ToolError('Der Pfad von '.$path.' steht fest in: '.implode(', ', $use['pfad']).'. Dort wäre die Datei nach dem Verschieben nicht mehr zu finden.');
+                throw new ToolError('Der Pfad von '.$path.' steht fest in: '.implode(', ', $use['pfad']).'. Dort wäre '.($isFolder ? 'der Ordner' : 'die Datei').' nach dem Verschieben nicht mehr zu finden.');
+            }
+
+            if ($isFolder && ($to === $path || str_starts_with($to, $path.'/'))) {
+                throw new ToolError($path.' lässt sich nicht in sich selbst verschieben.');
             }
 
             if (isset($taken[$to]) || file_exists($this->projectDir.'/'.$to)) {
-                throw new ToolError('Im Zielordner gibt es schon '.basename($path).'.');
+                throw new ToolError('Im Zielordner gibt es schon '.basename($to).'.');
             }
 
             $taken[$to] = true;
-            $notes = $use['ordner'] ? ['Verschwindet aus: '.implode(', ', $use['ordner']).' (zeigt den ganzen Ordner).'] : [];
+            $moved = \dirname($path) !== \dirname($to);
+            $notes = $moved && $use['ordner'] ? ['Verschwindet aus: '.implode(', ', $use['ordner']).' (zeigt den ganzen Ordner).'] : [];
+            $public = (new Folder(\dirname($to)))->isUnprotected();
 
-            if ($public !== (new Folder(\dirname($path)))->isUnprotected()) {
-                $notes[] = $public ? 'Wird über ihre Adresse öffentlich abrufbar.' : 'Ist danach nicht mehr öffentlich abrufbar.';
+            if ($moved && $public !== (new Folder(\dirname($path)))->isUnprotected()) {
+                $notes[] = $public ? 'Wird über ihre Adresse öffentlich abrufbar.' : 'Ist danach nur noch öffentlich abrufbar, wenn der Ordner selbst freigegeben ist.';
             }
 
             $out[] = ['von' => $path, 'nach' => $to] + ($use['kennung'] ? ['verwendet_in' => $use['kennung']] : []) + ($notes ? ['achtung' => implode(' ', $notes)] : []);
@@ -292,10 +375,13 @@ final class FileService
         return ['dateien' => $out];
     }
 
-    public function move(array $paths, string $folder): array
+    private function runRelocation(array $result): array
     {
-        $result = $this->checkMove($paths, $folder);
+        $folders = array_filter(array_column($result['dateien'], 'von'), fn ($path) => is_dir($this->projectDir.'/'.$path));
         $this->relocate(array_column($result['dateien'], 'nach', 'von'), static fn ($from, $to) => Dbafs::moveResource($from, $to));
+
+        // Öffentliche Ordner sind über Verknüpfungen erreichbar, die Contao nach dem Umzug neu anlegen muss
+        $folders && (new Automator())->generateSymlinks();
 
         return $result;
     }
@@ -304,8 +390,10 @@ final class FileService
     public function checkDelete(array $paths): array
     {
         $out = [];
+        $paths = $this->files($paths);
+        $this->access->file(ContaoCorePermissions::USER_CAN_DELETE_FILE, ...$paths);
 
-        foreach ($this->uses($this->files($paths)) as $path => $use) {
+        foreach ($this->uses($paths) as $path => $use) {
             if ($places = array_unique(array_merge(...array_values($use)))) {
                 throw new ToolError($path.' wird noch verwendet: '.implode(', ', $places).'. Bitte zuerst dort entfernen.');
             }
@@ -335,8 +423,24 @@ final class FileService
     /** Nach dem Speichern: Seiten, die eine verschobene Datei zeigen, kennen sonst noch die alte Adresse. */
     public function clearCache(): void
     {
-        $this->touched && $this->cacheTags->invalidateTags(array_keys($this->touched));
+        $this->touched && $this->cacheTags->invalidateTagsFor(array_keys($this->touched));
         $this->touched = [];
+    }
+
+    private function assertFolderName(string $name): void
+    {
+        if (!preg_match('/^[\p{L}\p{N}][\p{L}\p{N} _.-]{0,79}(?<![ .])$/Du', $name)) {
+            throw new ToolError('Ordnernamen bitte nur aus Buchstaben, Ziffern, Leerzeichen, Punkt, Binde- und Unterstrich, höchstens 80 Zeichen.');
+        }
+    }
+
+    /** Zielordner, in den der Benutzer hochladen darf. */
+    public function uploadTarget(string $folder): string
+    {
+        $folder = $this->target($folder);
+        $this->access->file(ContaoCorePermissions::USER_CAN_UPLOAD_FILES, $folder);
+
+        return $folder;
     }
 
     /** Zielordner für Neues. Ein Ordner, den eine Galerie komplett anzeigt, würde Uploads sofort veröffentlichen. */
@@ -373,8 +477,8 @@ final class FileService
         return $path;
     }
 
-    /** @return list<string> Vorhandene Bilder und PDF, jede nur einmal */
-    private function files(array $paths): array
+    /** @return list<string> Vorhandene Dateien (und auf Wunsch Ordner), jede nur einmal */
+    private function files(array $paths, bool $folders = false): array
     {
         if (!$paths || \count($paths) > self::MAX_FILES) {
             throw new ToolError('Bitte 1 bis '.self::MAX_FILES.' Dateien angeben.');
@@ -387,8 +491,20 @@ final class FileService
         }
 
         foreach ($paths as $path) {
-            if (!isset(self::TYPES[strtolower(pathinfo($path, PATHINFO_EXTENSION))]) || !is_file($this->projectDir.'/'.$path) || is_link($this->projectDir.'/'.$path)) {
-                throw new ToolError($path.' ist kein vorhandenes Bild oder PDF. Ordner und andere Dateien bitte im Backend verwalten.');
+            if ($folders && 'files' !== $path && is_dir($this->projectDir.'/'.$path) && !is_link($this->projectDir.'/'.$path)) {
+                if (FileGuard::containsBlocked($path)) {
+                    throw new ToolError($path.' enthält einen für Claude gesperrten Ordner.');
+                }
+
+                $this->model($path);
+
+                continue;
+            }
+
+            $extension = strtolower(pathinfo($path, PATHINFO_EXTENSION));
+
+            if (!isset(self::TYPES[$extension]) && !isset(self::DOCUMENTS[$extension]) || !is_file($this->projectDir.'/'.$path) || is_link($this->projectDir.'/'.$path)) {
+                throw new ToolError($path.' ist keine vorhandene Datei, die Claude verwalten darf. Andere Dateien bitte im Backend verwalten.');
             }
 
             $this->model($path);
@@ -511,7 +627,9 @@ final class FileService
                 }
             }
 
-            $name = '~(?<![\w.-])('.preg_quote(basename($path), '~').'|'.preg_quote(rawurlencode(basename($path)), '~').')~';
+            // Ordnernamen wie „bilder“ sind zu allgemein, dort zählt nur der ganze Pfad
+            $isFolder = is_dir($this->projectDir.'/'.$path);
+            $name = '~(?<![\w.-])('.preg_quote($isFolder ? $path : basename($path), '~').'|'.preg_quote($isFolder ? $encoded : rawurlencode(basename($path)), '~').')'.($isFolder ? '(?![\w.-])' : '').'~';
 
             foreach ($sources as $file => $text) {
                 if (preg_match($name, $text)) {
@@ -544,6 +662,16 @@ final class FileService
     private function model(string $path): FilesModel
     {
         return FilesModel::findByPath($path) ?? throw new ToolError('Nicht gefunden: '.$path);
+    }
+
+    /** Wie beim Hochladen im Backend: entfernt Skripte und Verweise nach außen. */
+    private function cleanSvg(string $svg): string
+    {
+        $sanitizer = new Sanitizer();
+        $sanitizer->removeRemoteReferences(true);
+        $clean = str_contains($svg, '<svg') ? $sanitizer->sanitize($svg) : false;
+
+        return $clean ?: throw new ToolError('Die SVG-Datei ist beschädigt.');
     }
 
     /** Verkleinert Fotos und entfernt Aufnahmeort, Kameradaten und andere Zusatzangaben. Animationen bleiben unverändert. */

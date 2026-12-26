@@ -1,0 +1,78 @@
+{% extends ['@Contao/be_main.html.twig', '@Contao/be_main.html5'] %}
+{% trans_default_domain 'ContaoClaudeMcp' %}
+
+{% block main_content %}
+    <div class="tl_message">
+        {% if not enabled %}<p class="tl_error">{{ 'manage.status'|trans }}: {{ 'manage.off'|trans }}</p>{% endif %}
+        {% if enabled and is_admin %}<p class="tl_confirm">{{ 'manage.status'|trans }}: {{ 'manage.on'|trans }}</p>{% endif %}
+        {% if not host_ok %}<p class="tl_error">{{ 'manage.host'|trans }}</p>{% endif %}
+        {% if can_connect and needs_two_factor %}<p class="tl_error">{{ '2fa.text'|trans }} <a href="{{ path('contao_backend', {do: 'security'}) }}">{{ '2fa.button'|trans }}</a></p>{% endif %}
+        {% for folder in missing_folders %}<p class="tl_error">{{ 'manage.folder'|trans({'%folder%': folder}) }}</p>{% endfor %}
+    </div>
+
+    <form method="post" class="tl_form">
+        <input type="hidden" name="REQUEST_TOKEN" value="{{ request_token }}">
+        <div class="tl_formbody_edit">
+            <fieldset class="tl_tbox nolegend">
+                <div class="widget">
+                    <h3>{{ 'manage.address'|trans }}</h3>
+                    <p><code>{{ address }}</code></p>
+                    <p>{{ 'manage.howto'|trans }}</p>
+                </div>
+            </fieldset>
+            <fieldset class="tl_box nolegend">
+                <div class="widget">
+                    <h3>{{ (is_admin ? 'manage.connections_all' : 'manage.connections')|trans }}</h3>
+                    {% for c in connections %}
+                        <p><strong>{{ c.client }}</strong>, {{ (c.write ? 'scope.write' : 'scope.read')|trans }}<br>
+                            {{ 'manage.since'|trans({'%date%': c.started|date('Y-m-d H:i'), '%user%': c.username, '%renewed%': c.renewed|date('Y-m-d H:i')}) }}<br>
+                            <button type="submit" class="tl_submit" name="action" value="{{ c.family }}">{{ 'manage.disconnect'|trans }}</button></p>
+                    {% else %}
+                        <p>{{ 'manage.none'|trans }}</p>
+                    {% endfor %}
+                </div>
+            </fieldset>
+            {% if test_keys %}
+                <fieldset class="tl_box nolegend">
+                    <div class="widget">
+                        <h3>{{ 'manage.test_key'|trans }}</h3>
+                        {% if test_key %}
+                            <p><strong>{{ 'manage.test_once'|trans }}</strong></p>
+                            <pre>claude mcp add --transport http contao-test {{ address }} --header "Authorization: Bearer {{ test_key }}"</pre>
+                        {% endif %}
+                        <p>{{ 'manage.test_help'|trans }}</p>
+                        <p><button type="submit" class="tl_submit" name="action" value="testread">{{ 'scope.read'|trans }}</button>
+                            {% if can_write %}<button type="submit" class="tl_submit" name="action" value="testwrite">{{ 'scope.write'|trans }}</button>{% endif %}</p>
+                    </div>
+                </fieldset>
+            {% endif %}
+            {% if is_admin %}
+                <fieldset class="tl_box nolegend">
+                    <div class="widget">
+                        <h3><label for="ctrl_instructions">{{ 'manage.instructions'|trans }}</label></h3>
+                        <textarea name="instructions" id="ctrl_instructions" class="tl_textarea" rows="6" maxlength="{{ max_instructions }}">{{ instructions }}</textarea>
+                        <p>{{ 'manage.instructions_help'|trans }}</p>
+                        <p><button type="submit" class="tl_submit" name="action" value="instructions">{{ 'manage.save'|trans }}</button></p>
+                    </div>
+                </fieldset>
+                <fieldset class="tl_box nolegend">
+                    <div class="widget">
+                        <h3>{{ 'manage.rights'|trans }}</h3>
+                        <p>{{ 'manage.rights_help'|trans }}</p>
+                        {% if tables %}<p>{{ 'manage.tables'|trans }}</p>
+                        <pre>contao_claude_mcp:
+    tables: [{{ tables|join(', ') }}]</pre>{% endif %}
+                    </div>
+                </fieldset>
+            {% endif %}
+        </div>
+        {% if is_admin %}
+            <div class="tl_formbody_submit">
+                <div class="tl_submit_container">
+                    <button type="submit" class="tl_submit" name="action" value="{{ enabled ? 'off' : 'on' }}">{{ (enabled ? 'manage.turn_off' : 'manage.turn_on')|trans }}</button>
+                    <button type="submit" class="tl_submit" name="action" value="all">{{ 'manage.all'|trans }}</button>
+                </div>
+            </div>
+        {% endif %}
+    </form>
+{% endblock %}
