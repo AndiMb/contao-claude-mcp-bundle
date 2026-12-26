@@ -25,13 +25,17 @@ final class Schema
         'form_field' => ['table' => 'tl_form_field', 'do' => 'form', 'title' => 'label', 'parents' => ['form'], 'sorted' => true, 'live' => '!invisible', 'can' => ['create', 'copy', 'move', 'delete'], 'label' => 'Formularfeld'],
         'module' => ['table' => 'tl_module', 'do' => 'themes', 'title' => 'name', 'parents' => ['theme'], 'sorted' => false, 'live' => null, 'can' => ['create', 'copy'], 'label' => 'Modul'],
         'layout' => ['table' => 'tl_layout', 'do' => 'themes', 'title' => 'name', 'parents' => ['theme'], 'sorted' => false, 'live' => null, 'can' => [], 'label' => 'Seitenlayout'],
+        // Notification Center: nur kopieren, denn Neues bräuchte Empfänger und Absender
+        'notification' => ['table' => 'tl_nc_notification', 'do' => 'nc_notifications', 'title' => 'title', 'parents' => [], 'sorted' => false, 'live' => null, 'can' => ['copy'], 'label' => 'Benachrichtigung'],
+        'notification_message' => ['table' => 'tl_nc_message', 'do' => 'nc_notifications', 'title' => 'title', 'parents' => ['notification'], 'sorted' => true, 'live' => 'published', 'can' => [], 'label' => 'Nachricht einer Benachrichtigung'],
+        'notification_text' => ['table' => 'tl_nc_language', 'do' => 'nc_notifications', 'title' => 'email_subject', 'parents' => ['notification_message'], 'sorted' => false, 'live' => null, 'can' => [], 'label' => 'Mailtext'],
         // Nur lesbar, damit Module und Layouts zugeordnet werden können
         'theme' => ['table' => 'tl_theme', 'do' => 'themes', 'title' => 'name', 'parents' => [], 'sorted' => false, 'live' => null, 'can' => [], 'readonly' => true, 'label' => 'Theme'],
     ];
 
     /**
      * Freigegebene Felder. Bewusst nicht dabei: Zugriffsschutz, Rechte, Domains, fremde Script-Adressen,
-     * eigener Code, Mail-Empfänger, Datenablage und Zwischenspeicherung von Formularen, Mitgliederverwaltung.
+     * eigener Code, Mail-Empfänger und -Absender, Einschalten von Mailversand und Datenablage in Formularen, Mitgliederverwaltung.
      * Felder weiterer Erweiterungen ergänzt der Betreiber über extra_fields.
      */
     private const FIELDS = [
@@ -42,8 +46,11 @@ final class Schema
         'tl_news_archive' => 'title jumpTo',
         'tl_calendar_events' => 'title featured alias author addTime startTime endTime startDate endDate pageTitle robots description canonicalLink location address teaser IMG recurring repeatEach recurrences addEnclosure enclosure source linkText jumpTo articleId url target cssClass searchIndexer published start stop noComments',
         'tl_calendar' => 'title jumpTo',
-        'tl_form' => 'title alias jumpTo confirmation customTpl novalidate attributes formID ajax',
+        'tl_form' => 'title alias jumpTo confirmation customTpl novalidate attributes formID ajax subject targetTable nc_notification',
         'tl_form_field' => 'type label name text html options mandatory rgxp placeholder help customRgxp errorMsg minlength maxlength minval maxval step size multiple mSize class value accesskey fSize customTpl slabel imageSubmit singleSRC altchaAuto altchaHideLogo altchaHideFooter altchaFloating autocomplete invisible leadStore',
+        'tl_nc_notification' => 'title',
+        'tl_nc_message' => 'title published start stop',
+        'tl_nc_language' => 'fallback email_subject email_text email_html',
         'tl_module' => 'name headline type ariaLabel levelOffset showLevel hardLimit defineRoot rootPage navigationTpl customTpl pages showHidden customLabel jumpTo overviewPage form queryType fuzzy contextLength minKeywordLength perPage searchType searchTpl inColumn skipFirst loadFirst singleSRC imgSize useCaption fullsize multiSRC html numberOfItems cssID news_archives news_featured news_jumpToCurrent news_readerModule news_template news_format news_startDay news_order news_showQuantity news_keepCanonical cal_calendar cal_noSpan cal_hideRunning cal_startDay cal_format cal_ignoreDynamic cal_order cal_readerModule cal_limit cal_template cal_ctemplate cal_showQuantity cal_featured cal_keepCanonical RSTS',
         'tl_layout' => 'name rows headerHeight footerHeight cols widthLeft widthRight sections framework external modules minifyMarkup lightboxSize defaultImageDensities viewport titleTag cssClass addJQuery jquery addMooTools mootools externalJs scripts static width align',
     ];
@@ -54,6 +61,17 @@ final class Schema
     private const ALLOWED_TYPES = [
         'tl_page' => ['root', 'regular', 'forward', 'redirect', 'error_404', 'error_503'],
         'tl_module' => ['navigation', 'customnav', 'breadcrumb', 'quicknav', 'quicklink', 'booknav', 'articlenav', 'sitemap', 'form', 'search', 'html', 'randomImage', 'newslist', 'newsreader', 'newsarchive', 'newsmenu', 'eventlist', 'eventreader', 'calendar', 'eventmenu', 'rocksolid_slider'],
+        // Nur Mails nach einem Formular, nicht die zu Anmeldung, Passwort und Newsletter
+        'tl_nc_notification' => ['core_form'],
+    ];
+
+    /** Tabellen von Contao und verbreiteten Erweiterungen. In sie darf nie ein Formular schreiben, das Claude eingestellt hat. */
+    private const SYSTEM_TABLES = [
+        'tl_article', 'tl_calendar', 'tl_calendar_events', 'tl_calendar_feed', 'tl_claude_mcp', 'tl_comments', 'tl_comments_notify', 'tl_content', 'tl_crawl_queue', 'tl_cron_job', 'tl_faq', 'tl_faq_category',
+        'tl_favorites', 'tl_files', 'tl_form', 'tl_form_field', 'tl_image_size', 'tl_image_size_item', 'tl_job', 'tl_layout', 'tl_lead', 'tl_lead_data', 'tl_lead_export', 'tl_log', 'tl_member', 'tl_member_group',
+        'tl_message_queue', 'tl_module', 'tl_nc_gateway', 'tl_nc_language', 'tl_nc_message', 'tl_nc_notification', 'tl_news', 'tl_news_archive', 'tl_news_feed', 'tl_newsletter', 'tl_newsletter_channel',
+        'tl_newsletter_deny_list', 'tl_newsletter_recipients', 'tl_opt_in', 'tl_opt_in_related', 'tl_page', 'tl_preview_link', 'tl_remember_me', 'tl_rocksolid_slide', 'tl_rocksolid_slider', 'tl_search',
+        'tl_search_index', 'tl_search_term', 'tl_session', 'tl_style', 'tl_style_sheet', 'tl_templates', 'tl_theme', 'tl_trusted_device', 'tl_undo', 'tl_user', 'tl_user_group', 'tl_version', 'tl_workflow',
     ];
 
     private const BLOCKED_TYPES = [
@@ -65,14 +83,15 @@ final class Schema
     public const NEVER = [
         'id', 'pid', 'ptable', 'sorting', 'tstamp', 'protected', 'showProtected', 'groups', 'guests', 'includeChmod', 'cuser', 'cgroup', 'chmod', 'dns', 'useSSL', 'staticFiles', 'staticPlugins',
         'enableCsp', 'csp', 'cspReportOnly', 'mailerTransport', 'adminEmail', 'enforceTwoFactor', 'twoFactorJumpTo', 'unfilteredHtml', 'data', 'rsce_data',
-        'sendViaEmail', 'recipient', 'subject', 'format', 'storeValues', 'targetTable', 'storeSession', 'allowTags', 'method', 'uploadFolder', 'storeFile', 'homeDir',
+        'sendViaEmail', 'recipient', 'format', 'storeValues', 'storeSession', 'allowTags', 'method', 'uploadFolder', 'storeFile', 'homeDir',
         'head', 'script', 'onload', 'analytics', 'template', 'editable', 'memberTpl', 'list_table', 'list_fields', 'list_where', 'list_search', 'list_sort', 'list_info', 'list_info_where', 'rss_feed',
     ];
 
     /** Auch über extra_types nie erreichbar: Anmeldung, Mitgliederdaten, freier Code, beliebige Tabellen. */
     public const NEVER_TYPES = ['unfiltered_html', 'php', 'template', 'login', 'logout', 'lostPassword', 'closeAccount', 'personalData', 'registration', 'changePassword', 'two_factor', 'close_account', 'change_password', 'lost_password', 'personal_data', 'manage_passkeys', 'subscribe', 'unsubscribe', 'comments', 'listing', 'upload', 'password', 'error_401', 'error_403'];
 
-    private const BUNDLES = ['news' => 'ContaoNewsBundle', 'news_archive' => 'ContaoNewsBundle', 'event' => 'ContaoCalendarBundle', 'calendar' => 'ContaoCalendarBundle'];
+    private const BUNDLES = ['news' => 'ContaoNewsBundle', 'news_archive' => 'ContaoNewsBundle', 'event' => 'ContaoCalendarBundle', 'calendar' => 'ContaoCalendarBundle',
+        'notification' => 'Terminal42NotificationCenterBundle', 'notification_message' => 'Terminal42NotificationCenterBundle', 'notification_text' => 'Terminal42NotificationCenterBundle'];
 
     public const BLOCKED_INPUTS = ['password', 'chmod', 'cud', 'upload'];
 
@@ -145,6 +164,28 @@ final class Schema
     {
         self::assertInput($GLOBALS['TL_DCA'][$table]['fields'][$field] ?? [], $field, $value);
         'type' === $field && self::assertType($table, $value);
+
+        if ('tl_form' === $table && 'targetTable' === $field && '' !== (string) $value && !self::isFormTable((string) $value)) {
+            throw new ToolError(\sprintf('targetTable: Die Tabelle „%s“ ist für Claude gesperrt. Der Betreiber gibt Tabellen für Formulare in config/config.yaml unter form_tables frei.', $value));
+        }
+    }
+
+    /** Hat der Betreiber diese Tabelle als Ziel für Formulare freigegeben? */
+    public static function isFormTable(string $table): bool
+    {
+        foreach (System::getContainer()->getParameter('contao_claude_mcp.form_tables') as $pattern) {
+            if (fnmatch($pattern, $table)) {
+                return !\in_array($table, self::SYSTEM_TABLES, true);
+            }
+        }
+
+        return false;
+    }
+
+    /** Für die Konfiguration: eigene Tabellen, höchstens mit einem * am Ende, und nichts, was Contao selbst gehört. */
+    public static function isSafeFormPattern(string $pattern): bool
+    {
+        return 1 === preg_match('~^tl_[a-z0-9_]+\*?$~D', $pattern) && !array_filter(self::SYSTEM_TABLES, static fn ($table) => fnmatch($pattern, $table));
     }
 
     public static function assertInput(array $dca, string $field, mixed $value): void

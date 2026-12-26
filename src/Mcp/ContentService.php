@@ -119,6 +119,7 @@ final class ContentService
             'nachrichtenarchive' => !isset(Schema::types()['news']) ? [] : $this->db->fetchAllAssociative('SELECT a.id, a.title, COUNT(n.id) AS anzahl FROM tl_news_archive a LEFT JOIN tl_news n ON n.pid=a.id GROUP BY a.id, a.title ORDER BY a.title'),
             'kalender' => !isset(Schema::types()['event']) ? [] : $this->db->fetchAllAssociative('SELECT c.id, c.title, COUNT(e.id) AS anzahl FROM tl_calendar c LEFT JOIN tl_calendar_events e ON e.pid=c.id GROUP BY c.id, c.title ORDER BY c.title'),
             'formulare' => $this->db->fetchAllAssociative('SELECT id, title FROM tl_form ORDER BY title'),
+            'benachrichtigungen' => !isset(Schema::types()['notification']) ? [] : $this->db->fetchAllAssociative("SELECT id, title FROM tl_nc_notification WHERE type='core_form' ORDER BY title"),
             'themes' => $this->db->fetchAllAssociative('SELECT id, name FROM tl_theme ORDER BY name'),
             'typen' => array_map(static fn ($d) => $d['label'], Schema::types()),
         ];
@@ -338,6 +339,8 @@ final class ContentService
             try {
                 $attributes = Widget::getAttributesFromDca($dca, $field, $value, $field, $table, $dc);
                 $options = $this->options($attributes['options'] ?? []);
+                // Als Ziel eines Formulars nur die freigegebenen Tabellen nennen
+                'tl_form' === $table && 'targetTable' === $field && $options = array_filter($options, static fn ($t) => Schema::isFormTable((string) $t), ARRAY_FILTER_USE_KEY);
                 $options && $info['werte'] = \array_slice($options, 0, 80, true);
             } catch (\Throwable) {
                 // Optionen sind nur eine Hilfe
@@ -505,6 +508,11 @@ final class ContentService
     public function copy(string $type, int $id, int|null $parent, string|null $parentType, int|null $after, bool $children): array
     {
         $def = $this->assertCan($type, 'copy');
+
+        if ($def['parents'] && null === $parent) {
+            throw new ToolError('Angabe fehlt: parent_id');
+        }
+
         $this->assertRecord($type, $id);
         $protection = $this->protection($def['table'], $this->row($type, $id));
         $new = $this->position($type, $id, 'copy', $parent ?? 0, $parentType, $after, $children);
@@ -1060,7 +1068,13 @@ final class ContentService
 
     private function assertRecord(string $type, int $id): void
     {
-        Schema::assertType(Schema::type($type)['table'], $this->row($type, $id)['type'] ?? '');
+        $row = $this->row($type, $id);
+        Schema::assertType(Schema::type($type)['table'], $row['type'] ?? '');
+
+        // Für Nachrichten und Mailtexte gilt die Art ihrer Benachrichtigung
+        if (\in_array($type, ['notification_message', 'notification_text'], true)) {
+            $this->assertRecord('notification_text' === $type ? 'notification_message' : 'notification', (int) $row['pid']);
+        }
     }
 
     /** Alle Zugriffsbeschränkungen, die für einen Eintrag gelten, einschließlich der geerbten. */
@@ -1131,6 +1145,7 @@ final class ContentService
         $out = ['id' => (int) $row['id'], 'titel' => $this->title($type, $row)];
         isset($row['type']) && '' !== $row['type'] && $out['art'] = $row['type'];
         isset($row['alias']) && '' !== $row['alias'] && $out['alias'] = $row['alias'];
+        'notification_text' === $type && $out['sprache'] = $row['language'];
         'news' === $type && $out['datum'] = date('Y-m-d H:i', (int) $row['time']);
         'event' === $type && $out['beginn'] = date($row['addTime'] ? 'Y-m-d H:i' : 'Y-m-d', (int) $row['startTime']);
         $def['live'] && $out['veroeffentlicht'] = $this->isLive($def, $row);

@@ -384,6 +384,74 @@ def test_preview_of_forwarding_entries(mcp, site):
     assert sql("SELECT COUNT(*) FROM tl_preview_link") == links
 
 
+def notification(kind="core_form"):
+    """Benachrichtigung wie aus dem Backend, mit Empfänger und Absender."""
+    sql("INSERT INTO tl_nc_gateway (tstamp,title,type) SELECT 1,'Mail','mailer' FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM tl_nc_gateway)")
+    n = sql(f"INSERT INTO tl_nc_notification (tstamp,title,type) VALUES (1,'Bestätigung 2026','{kind}'); SELECT LAST_INSERT_ID()")
+    m = sql(f"INSERT INTO tl_nc_message (tstamp,pid,sorting,title,gateway,published) SELECT 1,{n},128,'Mail an Chor',MIN(id),1 FROM tl_nc_gateway; SELECT LAST_INSERT_ID()")
+    t = sql(f"INSERT INTO tl_nc_language (tstamp,pid,language,fallback,recipients,email_sender_address,email_subject,email_mode,email_text) VALUES (1,{m},'de',1,'##form_email##','info@example.org','Anmeldung 2026','textOnly','Frist 2026, ##form_chor##'); SELECT LAST_INSERT_ID()")
+    return int(n), int(m), int(t)
+
+
+def test_form_target_and_mail(mcp, site):
+    """Formular für das neue Jahr: Kopie bekommt eigene Tabelle, Betreff und Benachrichtigung."""
+    for t in ("tl_test_2026", "tl_test_2027", "tl_fremd"):
+        sql(f"CREATE TABLE IF NOT EXISTS {t} (id int unsigned NOT NULL auto_increment PRIMARY KEY, chor varchar(255) NOT NULL DEFAULT '')")
+    n, _, _ = notification()
+    other, _, _ = notification("member_password")
+    form = sql(f"INSERT INTO tl_form (tstamp,title,alias,sendViaEmail,recipient,subject,format,storeValues,targetTable,method,nc_notification) VALUES (1,'Anmeldung 2026','a{secrets.token_hex(4)}',1,'info@example.org','Anmeldung 2026','raw',1,'tl_test_2026','POST',{n}); SELECT LAST_INSERT_ID()")
+    c = mcp("copy_item", type="form", id=int(form))["kopie"]
+    assert c["felder"]["targetTable"] == "tl_test_2026" and c["felder"]["subject"] == "Anmeldung 2026" and "recipient" in c["nur_im_backend"]
+    werte = mcp("describe_fields", type="form", id=c["id"])["felder"]["targetTable"]["werte"]
+    assert {"tl_test_2026", "tl_test_2027"} <= set(werte) and not {"tl_user", "tl_fremd"} & set(werte)
+    for table in ("tl_user", "tl_fremd", "tl_test_gibtsnicht"):
+        mcp.fail("update_item", type="form", id=c["id"], version=c["version"], fields={"targetTable": table})
+    mcp.fail("update_item", type="form", id=c["id"], version=c["version"], fields={"nc_notification": other})
+    mcp.approve("update_item", type="form", id=c["id"], version=c["version"], fields={"subject": "Anmeldung 2027", "targetTable": "tl_test_2027", "nc_notification": n})
+    assert sql(f"SELECT subject,targetTable,recipient,nc_notification FROM tl_form WHERE id={c['id']}").split("\t") == ["Anmeldung 2027", "tl_test_2027", "info@example.org", str(n)]
+    assert sql(f"SELECT targetTable FROM tl_form WHERE id={form}") == "tl_test_2026"
+
+
+def test_notification_copy_and_text(mcp, site):
+    """Kopie behält Empfänger und Absender, ist unveröffentlicht, und nur ihr Text wird geändert."""
+    n, m, t = notification()
+    assert n in [b["id"] for b in mcp("site_overview")["benachrichtigungen"]]
+    c = mcp("copy_item", type="notification", id=n)["kopie"]
+    msg = c["enthaelt"]["notification_message"][0]
+    assert msg["id"] != m and msg["veroeffentlicht"] is False
+    text = mcp("get_item", type="notification_message", id=msg["id"])["enthaelt"]["notification_text"][0]
+    assert text["sprache"] == "de"
+    g = mcp("get_item", type="notification_text", id=text["id"])
+    assert g["felder"]["email_text"] == "Frist 2026, ##form_chor##" and {"recipients", "email_sender_address"} <= set(g["nur_im_backend"]), g
+    assert "info@example.org" not in json.dumps(g)
+    new = "Frist 31.01.2027 & mehr\n\nChor: ##form_chor##\nam {{date::d.m.Y}}"
+    mcp.approve("update_item", type="notification_text", id=g["id"], version=g["version"], fields={"email_subject": "Anmeldung 2027", "email_text": new, "fallback": True})
+    assert sql(f"SELECT recipients,email_sender_address,email_subject,language,fallback FROM tl_nc_language WHERE id={g['id']}").split("\t") == ["##form_email##", "info@example.org", "Anmeldung 2027", "de", "1"]
+    assert mcp("get_item", type="notification_text", id=g["id"])["felder"]["email_text"] == new
+    assert sql(f"SELECT email_text FROM tl_nc_language WHERE id={t}") == "Frist 2026, ##form_chor##"
+    v = mcp("get_item", type="notification", id=c["id"])["version"]
+    mcp.approve("update_item", type="notification", id=c["id"], version=v, fields={"title": "Bestätigung 2027"})
+    mcp.approve("set_published", type="notification_message", id=msg["id"], published=True)
+    assert sql(f"SELECT published FROM tl_nc_message WHERE id={msg['id']}") == "1"
+
+
+def test_notification_limits(mcp, site):
+    n, m, t = notification()
+    v = mcp("get_item", type="notification_text", id=t)["version"]
+    for bad in ({"recipients": "x@evil.example"}, {"email_sender_address": "x@evil.example"}, {"email_recipient_bcc": "x@evil.example"}, {"email_replyTo": "x@evil.example"}, {"attachments": ["files/x.pdf"]}, {"attachment_tokens": "##x##"}):
+        assert "gesperrt" in mcp.fail("update_item", type="notification_text", id=t, version=v, fields=bad)
+    mcp.fail("create_item", type="notification", fields={"title": "x"})
+    mcp.fail("create_item", type="notification_text", parent_id=m, fields={"email_subject": "x"})
+    mcp.fail("delete_item", type="notification", id=n)
+    assert "parent_id" in mcp.fail("copy_item", type="page", id=site)
+    n, m, t = notification("member_password")
+    assert n not in [b["id"] for b in mcp("site_overview")["benachrichtigungen"]]
+    mcp.fail("copy_item", type="notification", id=n)
+    mcp.fail("set_published", type="notification_message", id=m, published=False)
+    v = mcp("get_item", type="notification_text", id=t)["version"]
+    assert "gesperrt" in mcp.fail("update_item", type="notification_text", id=t, version=v, fields={"email_text": "x"})
+
+
 def test_language_root_module_layout(mcp, site):
     r = mcp("create_item", type="page", parent_id=0, fields={"title": "Website en", "type": "root", "language": "en", "urlPrefix": "p" + secrets.token_hex(3), "maintenanceMode": True})["angelegt"]
     assert r["felder"]["language"] == "en" and r["felder"]["maintenanceMode"] is True and r["veroeffentlicht"] is False
@@ -1396,7 +1464,7 @@ def test_english(browser, mcp):
     assert "Claude-Zugang" in browser.get(B + "/contao").text, "Menüpunkt"
 
 
-@pytest.mark.parametrize("bad", ["extra_fields: {tl_form: [recipient]}", "extra_fields: {tl_user: [username]}", "extra_types: {tl_module: [registration]}", "blocked_folders: [templates]", "blocked_folders: [files//theme]", "blocked_folders: [files/./theme]", "blocked_folders: [files/x/../theme]", "blocked_folders: [\"files/theme \"]", "extra_types: {tl_module: [subscribe]}", "extra_types: {tl_content: [close_account]}", "extra_fields: {tl_module: [showProtected]}", "base_url: http://example.org"])
+@pytest.mark.parametrize("bad", ["extra_fields: {tl_form: [recipient]}", "extra_fields: {tl_user: [username]}", "form_tables: [tl_user]", "form_tables: ['tl_*']", "form_tables: ['tl_mem*']", "form_tables: [\"*\"]", "form_tables: [tl_nc_language]", "form_tables: [messenger_messages]", "extra_types: {tl_module: [registration]}", "blocked_folders: [templates]", "blocked_folders: [files//theme]", "blocked_folders: [files/./theme]", "blocked_folders: [files/x/../theme]", "blocked_folders: [\"files/theme \"]", "extra_types: {tl_module: [subscribe]}", "extra_types: {tl_content: [close_account]}", "extra_fields: {tl_module: [showProtected]}", "base_url: http://example.org"])
 def test_dangerous_config_rejected(bad):
     run = lambda *c: subprocess.run(["docker", "exec", "-i", "-w", "/var/www/html", "cmcp-web", "sh", "-c", *c], capture_output=True, text=True, encoding="utf8")
     run("cp config/config.yaml /tmp/c.yaml")

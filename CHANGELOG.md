@@ -1,5 +1,10 @@
 # Änderungen
 
+## 0.4.0 (Beta)
+- Formulare: Betreff, Benachrichtigung und Zieltabelle ändern. Als Zieltabelle gehen nur eigene Tabellen, die der Betreiber unter `form_tables` freigibt.
+- Notification Center: Benachrichtigungen zu Formularen lesen und kopieren, Betreff und Mailtext ändern. Empfänger, Absender und Anhänge bleiben gesperrt, ebenso die Mails zu Anmeldung, Passwort und Newsletter.
+- Behoben: Formulare ließen sich nur mit einer unnötigen Angabe `parent_id` kopieren
+
 ## 0.3.1 (Beta)
 - Die Feldbeschreibung nennt auch Felder, die erst ein Schalter einblendet, z. B. Bild, Alternativtext und Weiterleitungsziel, jeweils mit der Bedingung
 - Der Vorschaulink sagt bei Nachrichten und Terminen mit Weiterleitung, dass er nur das Ziel zeigt. Für Weiterleitungen auf eine feste URL gibt es keinen Link mehr, sondern den Hinweis auf die Seite mit der Liste.

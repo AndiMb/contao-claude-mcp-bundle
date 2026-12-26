@@ -18,7 +18,7 @@ final class Tools
 
     private const INSTRUCTIONS = <<<'TXT'
         Werkzeuge für die Website %s (Contao CMS). Antworte dem Nutzer in seiner Sprache.
-        Aufbau: Seite > Artikel > Inhaltselemente. Nachrichten und Termine haben Teaser-Felder und eigene Inhaltselemente. Beginne mit site_overview oder search.
+        Aufbau: Seite > Artikel > Inhaltselemente. Nachrichten und Termine haben Teaser-Felder und eigene Inhaltselemente. Mails nach einem Formular: Benachrichtigung > Nachricht > Mailtext. Beginne mit site_overview oder search.
         Regeln:
         1. Neues ist immer unsichtbar. Sichtbar wird es nur mit set_published.
         2. Werkzeuge mit approval_code laufen zweistufig: Der erste Aufruf ohne Code ändert nichts und liefert die Vorschau (alt/neu) samt Code. Zeige dem Nutzer die Vorschau in lesbarer Form und warte auf sein ausdrückliches Ja. Erst dann denselben Aufruf mit approval_code wiederholen. Den Code nie ohne Ja verwenden.
@@ -83,7 +83,7 @@ final class Tools
             ['list_files', 'Listet Ordner und Dateien unter files/ oder sucht nach Dateinamen.', ['folder' => $s('z. B. files/bilder, Standard files'), 'search' => $s('Teil des Dateinamens'), 'limit' => $i('Standard 100')], [], 'r'],
             ['check_site', 'Prüft, was Besucher sehen: kaputte interne Links, fehlende Bilder und Dateien, sichtbare Seiten ohne sichtbaren Artikel, Bilder ohne Alternativtext, abgelaufene Einträge. Ändert nichts und ruft keine fremden Adressen auf. Ohne page_id die ganze Website.', ['page_id' => $i('Nur diese Seite und ihre Unterseiten')], [], 'r'],
             ['create_item', 'Legt einen Eintrag unsichtbar an. Eine neue Seite bekommt automatisch einen Artikel. Pflichtfelder vorher mit describe_fields prüfen.', ['type' => $type, 'parent_id' => $parent, 'parent_type' => $parentType, 'after_id' => $after, 'fields' => $fields], ['type', 'fields'], 'c'],
-            ['copy_item', 'Kopiert einen Eintrag samt Inhalten, die Kopie ist unsichtbar. Kopierte Artikel sind ebenfalls unveröffentlicht.', ['type' => $type, 'id' => $id, 'parent_id' => $parent, 'parent_type' => $parentType, 'after_id' => $after, 'with_subpages' => ['type' => 'boolean', 'description' => 'Bei Seiten: Unterseiten mitkopieren']], ['type', 'id', 'parent_id'], 'c'],
+            ['copy_item', 'Kopiert einen Eintrag samt Inhalten, die Kopie ist unsichtbar. parent_id ist nötig, außer bei Formularen und Benachrichtigungen. Kopierte Artikel sind ebenfalls unveröffentlicht.', ['type' => $type, 'id' => $id, 'parent_id' => $parent, 'parent_type' => $parentType, 'after_id' => $after, 'with_subpages' => ['type' => 'boolean', 'description' => 'Bei Seiten: Unterseiten mitkopieren']], ['type', 'id'], 'c'],
             ['preview_link', 'Erzeugt einen 24 Stunden gültigen Link, der eine Seite, Nachricht oder einen Termin auch unveröffentlicht zeigt.', ['type' => $type, 'id' => $id], ['type', 'id'], 'c'],
             ['create_upload_link', 'Erzeugt einen 30 Minuten gültigen Link, über den der Nutzer Bilder oder PDF vom Handy oder Computer in einen Ordner hochlädt. Auch Programme können darüber direkt hochladen, die Antwort erklärt wie.', ['folder' => $s('Zielordner, z. B. files/bilder')], ['folder'], 'c'],
             ['create_folder', 'Legt einen leeren Ordner in einem vorhandenen Ordner unter files/ an.', ['path' => $s('Neuer Ordner, z. B. files/bilder/konzert-2027')], ['path'], 'c'],
