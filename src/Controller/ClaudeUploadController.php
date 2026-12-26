@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace AndiMb\ContaoClaudeMcpBundle\Controller;
 
+use AndiMb\ContaoClaudeMcpBundle\Mcp\Access;
+use AndiMb\ContaoClaudeMcpBundle\Mcp\ActivityLog;
 use AndiMb\ContaoClaudeMcpBundle\Mcp\Config;
 use AndiMb\ContaoClaudeMcpBundle\Mcp\ContentService;
 use AndiMb\ContaoClaudeMcpBundle\Mcp\FileService;
@@ -29,6 +31,8 @@ final class ClaudeUploadController
         private readonly Throttle $throttle,
         private readonly FileService $files,
         private readonly ContentService $content,
+        private readonly Access $access,
+        private readonly ActivityLog $log,
         private readonly TranslatorInterface $translator,
     ) {
     }
@@ -47,9 +51,13 @@ final class ClaudeUploadController
 
         if ($request->isMethod('POST')) {
             try {
-                $this->content->activeAdmin((int) $row['user'], (string) ($row['data']['cred'] ?? ''));
+                $this->content->login((int) $row['user'], (string) ($row['data']['cred'] ?? ''));
             } catch (ToolError $e) {
                 return new JsonResponse(['error' => $e->getMessage()], 403, ['Cache-Control' => 'no-store']);
+            }
+
+            if (!$this->access->can('write')) {
+                return new JsonResponse(['error' => 'Das Recht zum Hochladen über Claude wurde entzogen.'], 403, ['Cache-Control' => 'no-store']);
             }
 
             $file = $request->files->get('file');
@@ -63,8 +71,13 @@ final class ClaudeUploadController
             }
 
             try {
-                return new JsonResponse($this->files->store($file->getPathname(), $row['data']['folder'], $file->getClientOriginalName()));
+                $stored = $this->files->store($file->getPathname(), $row['data']['folder'], $file->getClientOriginalName());
+                $this->log->add((int) $row['user'], (string) $row['client'], 'upload', ['path' => $stored['path']], 'done');
+
+                return new JsonResponse($stored);
             } catch (ToolError $e) {
+                $this->log->add((int) $row['user'], (string) $row['client'], 'upload', ['folder' => $row['data']['folder']], 'rejected', $e->getMessage());
+
                 return new JsonResponse(['error' => $e->getMessage()], 422);
             }
         }
@@ -88,7 +101,7 @@ final class ClaudeUploadController
         $e = static fn (string $s) => htmlspecialchars($s, ENT_QUOTES);
 
         return new Response(
-            '<!DOCTYPE html><html lang="'.$locale.'"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>'.$e($t('title')).'</title><style>'.$css.'</style></head><body data-fail="'.$e($t('fail')).'"><main><h1>'.$e($t('title')).'</h1><p>'.$e($t('target')).': <strong>'.$e($row['data']['folder']).'</strong><br>'.$e($t('until', ['%time%' => date('H:i', (int) $row['expires'])])).'</p><label>'.$e($t('choose')).'<input type="file" multiple accept="image/*,application/pdf"></label><ul aria-live="polite"></ul></main><script>'.$js.'</script></body></html>',
+            '<!DOCTYPE html><html lang="'.$locale.'"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>'.$e($t('title')).'</title><style>'.$css.'</style></head><body data-fail="'.$e($t('fail')).'"><main><h1>'.$e($t('title')).'</h1><p>'.$e($t('target')).': <strong>'.$e($row['data']['folder']).'</strong><br>'.$e($t('until', ['%time%' => date('H:i', (int) $row['expires'])])).'</p><label>'.$e($t('choose')).'<input type="file" multiple accept="image/*,application/pdf,audio/*,video/mp4,video/webm,.vtt,.docx,.xlsx,.pptx,.odt,.ods"></label><ul aria-live="polite"></ul></main><script>'.$js.'</script></body></html>',
             200,
             [
                 'Content-Type' => 'text/html; charset=utf-8', 'Cache-Control' => 'no-store', 'X-Frame-Options' => 'DENY', 'Referrer-Policy' => 'no-referrer', 'X-Robots-Tag' => 'noindex',

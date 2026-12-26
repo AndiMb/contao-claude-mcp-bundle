@@ -25,6 +25,10 @@ final class Config
     public const CONNECTION_TTL = 180 * 86400;
     public const UPLOAD_TTL = 1800;
 
+    /** Schlüssel ohne OAuth, nur mit test_keys: true. */
+    public const TEST_CLIENT = 'test';
+    public const TEST_TTL = 7 * 86400;
+
     /** Nur diese beiden von Anthropic veröffentlichten Clients dürfen sich verbinden. */
     public const CLIENTS = [
         'https://claude.ai/oauth/mcp-oauth-client-metadata' => [
@@ -51,6 +55,8 @@ final class Config
         private readonly string $siteName,
         #[Autowire('%contao_claude_mcp.instructions%')]
         public readonly string $instructions,
+        #[Autowire('%contao_claude_mcp.test_keys%')]
+        public readonly bool $testKeys,
         private readonly RequestStack $requestStack,
         private readonly Connection $db,
     ) {

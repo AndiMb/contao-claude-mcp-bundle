@@ -40,6 +40,7 @@ final class SiteCheck
         private readonly Connection $db,
         private readonly ContentService $content,
         private readonly Config $config,
+        private readonly Access $access,
         #[Autowire(service: 'contao.routing.page_router')]
         private readonly RequestMatcherInterface $router,
         #[Autowire(service: 'contao.routing.page_404_router')]
@@ -513,6 +514,11 @@ final class SiteCheck
 
     private function hit(string $group, string $kind, string $type, array $row, array $details = []): void
     {
+        // Nur melden, was der Benutzer in Contao auch sehen darf
+        if (!$this->access->isAdmin() && !$this->content->canRead($type, $row)) {
+            return;
+        }
+
         $list = &$this->hits[$group][$kind];
         $list ??= ['anzahl' => 0, 'eintraege' => []];
 

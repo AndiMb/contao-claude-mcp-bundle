@@ -1,5 +1,23 @@
 # Änderungen
 
+## 0.5.0 (Beta)
+- Redakteure können Claude verbinden, wenn ihre Benutzergruppe es erlaubt. Verbinden, Bearbeiten, Veröffentlichen und Löschen sind eigene Rechte. Es gelten immer die Contao-Rechte des Benutzers, auch beim Lesen, Suchen und in der Dateiverwaltung.
+- Läuft auch mit Contao 5.3 LTS (ab 5.3.56) und PHP 8.2
+- Tabellen anderer Erweiterungen bearbeiten, nach Freigabe unter `tables`
+- FAQ bearbeiten, Newsletter-Entwürfe vorbereiten (ohne Versand und Empfängeradressen)
+- Claude-Protokoll im Backend: jede ausgeführte und abgelehnte Änderung, 180 Tage lang
+- Backend-Seite im Contao-Layout, mit eigenen Hinweisen an Claude und einer Liste freigebbarer Tabellen
+- Knopf „Claude“ im Backend und in der Frontend-Vorschau
+- Dateien und Ordner umbenennen, Ordner verschieben, kleine Dateien direkt ablegen; zusätzlich SVG (bereinigt), Audio, Video und Office-Dokumente
+- Vor dem Löschen nennt die Vorschau Stellen, die noch auf den Eintrag verweisen
+- Auf Wunsch befristete Testschlüssel ohne Anmeldung (`test_keys`, von selbst aus)
+- Listen nach Sichtbarkeit, Zeitraum und einzelnen Feldern filtern und sortieren
+- Trennt Claude die Verbindung, wird der Zugang auch auf der Website gelöscht (RFC 7009)
+- Abgelaufene Verbindungen werden täglich aufgeräumt
+- Contaos Regeln gelten jetzt überall genauso streng wie im Backend. Eine Seite ohne Seitenlayout bekommt zum Beispiel auch über Claude keinen Artikel mehr.
+
+Beim Aktualisieren die Datenbank aktualisieren. Für Administratoren ändert sich nichts.
+
 ## 0.4.0 (Beta)
 - Formulare: Betreff, Benachrichtigung und Zieltabelle ändern. Als Zieltabelle gehen nur eigene Tabellen, die der Betreiber unter `form_tables` freigibt.
 - Notification Center: Benachrichtigungen zu Formularen lesen und kopieren, Betreff und Mailtext ändern. Empfänger, Absender und Anhänge bleiben gesperrt, ebenso die Mails zu Anmeldung, Passwort und Newsletter.

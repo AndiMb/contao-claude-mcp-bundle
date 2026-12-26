@@ -111,19 +111,33 @@ final class TokenStore
         return (int) $this->db->fetchOne('SELECT used FROM '.self::TABLE.' WHERE id=?', [$id]);
     }
 
-    public function revokeFamily(string $family): void
+    public function revokeFamily(string $family, int|null $user = null): void
     {
-        $this->db->delete(self::TABLE, ['family' => $family]);
+        $this->db->delete(self::TABLE, ['family' => $family] + (null === $user ? [] : ['user' => $user]));
     }
 
     public function revokeAll(): void
     {
-        $this->db->executeStatement('DELETE FROM '.self::TABLE);
+        $this->db->executeStatement('DELETE FROM '.self::TABLE." WHERE kind!='cfg'");
     }
 
     public function purge(): void
     {
-        $this->db->executeStatement('DELETE FROM '.self::TABLE.' WHERE expires<?', [time()]);
+        $this->db->executeStatement('DELETE FROM '.self::TABLE.' WHERE expires<? AND kind!=\'cfg\'', [time()]);
+    }
+
+    /** Hinweise an Claude, die ein Administrator im Backend einträgt. */
+    public function instructions(): string
+    {
+        return (string) $this->db->fetchOne('SELECT data FROM '.self::TABLE." WHERE kind='cfg' AND hash='instructions'");
+    }
+
+    public function setInstructions(string $text): void
+    {
+        $this->db->transactional(function () use ($text): void {
+            $this->db->executeStatement('DELETE FROM '.self::TABLE." WHERE kind='cfg' AND hash='instructions'");
+            $this->db->insert(self::TABLE, ['tstamp' => time(), 'kind' => 'cfg', 'hash' => 'instructions', 'data' => $text]);
+        });
     }
 
     /** Sprache der Oberfläche: Deutsch oder Englisch. */
@@ -132,13 +146,13 @@ final class TokenStore
         return str_starts_with((string) $this->db->fetchOne('SELECT language FROM tl_user WHERE id=?', [$user]), 'de') ? 'de' : 'en';
     }
 
-    /** Aktive Verbindungen für die Übersichtsseite. */
-    public function connections(): array
+    /** Aktive Verbindungen für die Übersichtsseite, auf Wunsch nur die eines Benutzers. */
+    public function connections(int|null $user = null): array
     {
         return $this->db->fetchAllAssociative(
             "SELECT t.family, t.client, t.scope, t.started, MAX(t.tstamp) AS renewed, u.username
              FROM ".self::TABLE." t LEFT JOIN tl_user u ON u.id=t.user
-             WHERE t.kind='rt' AND t.expires>? GROUP BY t.family, t.client, t.scope, t.started, u.username ORDER BY t.started DESC",
+             WHERE (t.kind='rt' OR t.kind='at' AND t.client='".Config::TEST_CLIENT."') AND t.expires>?".(null === $user ? '' : ' AND t.user='.$user)." GROUP BY t.family, t.client, t.scope, t.started, u.username ORDER BY t.started DESC",
             [time()],
         );
     }

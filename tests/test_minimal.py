@@ -8,6 +8,9 @@ def test_core_only(browser):
     sql("INSERT INTO tl_page (pid,tstamp,sorting,title,alias,type,language,fallback,published,dns,urlPrefix,useSSL) VALUES (0,1,128,'Start','start','root','de',1,1,'','',0)")
     root = int(sql("SELECT id FROM tl_page WHERE pid=0"))
     m = Mcp(connect(browser)["access_token"])
+    # Ohne Seitenlayout legt Contao wie im Backend keinen Artikel an
+    assert "enthaelt" not in m("create_item", type="page", parent_id=root, fields={"title": "Ohne Layout"})["angelegt"]
+    sql("DELETE FROM tl_page WHERE pid>0; INSERT INTO tl_theme (tstamp,name) VALUES (1,'T'); INSERT INTO tl_layout (pid,tstamp,name,modules) VALUES (1,1,'L','a:1:{i:0;a:3:{s:3:\"mod\";s:1:\"0\";s:3:\"col\";s:4:\"main\";s:6:\"enable\";s:1:\"1\";}}'); UPDATE tl_page SET includeLayout=1, layout=1")
     o = m("site_overview")
     assert o["nachrichtenarchive"] == o["kalender"] == [] and "news" not in o["typen"] and "event" not in o["typen"]
     tools = {t["name"]: t for t in m.rpc("tools/list").json()["result"]["tools"]}
@@ -30,4 +33,4 @@ def test_contao_manager_accepts_package():
     import json
     with open(os.path.join(os.path.dirname(__file__), "..", "composer.json"), encoding="utf8") as f:
         c = json.load(f)
-    assert c["require"]["contao/core-bundle"] == "5.7.*" and c["conflict"]["contao/core-bundle"] == "<5.7.19"
+    assert c["require"]["contao/core-bundle"] == "5.3.* || 5.7.*" and c["conflict"]["contao/core-bundle"] == "<5.3.56 || >=5.4 <5.7.19"

@@ -30,6 +30,12 @@ final class FileGuard
         }
     }
 
+    /** Liegt in diesem Ordner ein gesperrter? Dann darf er auch nicht umziehen. */
+    public static function containsBlocked(string $folder): bool
+    {
+        return (bool) array_filter([...System::getContainer()->getParameter('contao_claude_mcp.blocked_folders'), ...self::privateFolders()], static fn ($dir) => str_starts_with($dir, $folder.'/'));
+    }
+
     public static function isAllowed(string $path): bool
     {
         try {

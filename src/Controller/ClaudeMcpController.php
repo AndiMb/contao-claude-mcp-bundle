@@ -22,7 +22,7 @@ final class ClaudeMcpController
 {
     private const MODERN = ['2026-07-28'];
     private const LEGACY = ['2025-11-25', '2025-06-18', '2025-03-26'];
-    private const MAX_BODY = 2 * 1024 * 1024;
+    private const MAX_BODY = 6 * 1024 * 1024;
 
     public function __construct(
         private readonly Config $config,
@@ -95,6 +95,13 @@ final class ClaudeMcpController
         $capabilities = ['tools' => (object) []];
         $info = ['name' => 'contao', 'title' => $this->config->siteName(), 'version' => InstalledVersions::getPrettyVersion('andimb/contao-claude-mcp-bundle') ?? 'dev'];
 
+        try {
+            // Auch die Hinweise des Betreibers bekommt nur, wer noch zugreifen darf
+            $tools = \in_array($method, ['initialize', 'server/discover', 'tools/list'], true) ? $this->tools->available($auth, $this->tokens->locale((int) $auth['user'])) : [];
+        } catch (ToolError $e) {
+            return $this->error($id, -32001, $e->getMessage(), $modern ? 403 : 200);
+        }
+
         $result = match (true) {
             'initialize' === $method && !$modern => [
                 'protocolVersion' => \in_array($params['protocolVersion'] ?? '', self::LEGACY, true) ? $params['protocolVersion'] : self::LEGACY[0],
@@ -102,7 +109,7 @@ final class ClaudeMcpController
             ],
             'server/discover' === $method => ['supportedVersions' => [...self::MODERN, ...self::LEGACY], 'capabilities' => $capabilities, 'instructions' => $this->tools->instructions()] + $cache,
             'ping' === $method => [],
-            'tools/list' === $method => ['tools' => $this->tools->definitions(str_contains($auth['scope'], Config::WRITE), $this->tokens->locale((int) $auth['user']))] + $cache,
+            'tools/list' === $method => ['tools' => $tools] + $cache,
             'tools/call' === $method => $this->callTool($params, $auth),
             default => null,
         };
@@ -153,7 +160,7 @@ final class ClaudeMcpController
 
         $row = $this->tokens->find('at', $m[1]);
 
-        if (!$row || !isset(Config::CLIENTS[$row['client']])) {
+        if (!$row || !isset(Config::CLIENTS[$row['client']]) && !($this->config->testKeys && Config::TEST_CLIENT === $row['client'])) {
             return null;
         }
 

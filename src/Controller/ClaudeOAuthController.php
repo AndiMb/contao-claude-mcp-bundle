@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace AndiMb\ContaoClaudeMcpBundle\Controller;
 
+use AndiMb\ContaoClaudeMcpBundle\Mcp\Access;
 use AndiMb\ContaoClaudeMcpBundle\Mcp\Config;
 use AndiMb\ContaoClaudeMcpBundle\Mcp\ContentService;
 use AndiMb\ContaoClaudeMcpBundle\Mcp\Throttle;
@@ -42,11 +43,8 @@ final class ClaudeOAuthController
         private readonly string $csrfName,
         private readonly LoggerInterface $contaoAccessLogger,
         private readonly UrlGeneratorInterface $urls,
-        #[Autowire('%contao_claude_mcp.blocked_folders%')]
-        private readonly array $blockedFolders,
-        #[Autowire('%kernel.project_dir%')]
-        private readonly string $projectDir,
         private readonly TranslatorInterface $translator,
+        private readonly Access $access,
     ) {
     }
 
@@ -73,6 +71,8 @@ final class ClaudeOAuthController
             'issuer' => $this->config->resource(),
             'authorization_endpoint' => $this->config->baseUrl().$this->urls->generate('claude_mcp_authorize', [], UrlGeneratorInterface::ABSOLUTE_PATH),
             'token_endpoint' => $this->config->resource().'/token',
+            'revocation_endpoint' => $this->config->resource().'/revoke',
+            'revocation_endpoint_auth_methods_supported' => ['none'],
             'response_types_supported' => ['code'],
             'response_modes_supported' => ['query'],
             'grant_types_supported' => ['authorization_code', 'refresh_token'],
@@ -88,7 +88,8 @@ final class ClaudeOAuthController
     public function authorize(Request $request): Response
     {
         $this->assertAvailable($request);
-        $user = $this->requireAdmin();
+        $user = $this->requireUser();
+        $canWrite = $this->access->allows($user, 'write');
 
         $q = $request->query;
         $client = $q->getString('client_id');
@@ -125,15 +126,16 @@ final class ClaudeOAuthController
                 '<p>%s</p>
                 <dl><dt>%s</dt><dd>%s</dd><dt>%s</dt><dd><strong>%s</strong></dd><dt>%s</dt><dd>%s</dd></dl>%s
                 <form method="post"><input type="hidden" name="REQUEST_TOKEN" value="%s">
-                <label><input type="radio" name="scope" value="write" checked> <span><strong>%s</strong><br>%s</span></label>
-                <label><input type="radio" name="scope" value="read"> <span><strong>%s</strong></span></label>
+                %s
+                <label><input type="radio" name="scope" value="read"%s> <span><strong>%s</strong></span></label>
                 <p class="muted">%s</p>
                 <button class="btn" name="decision" value="allow">%s</button> <button class="btn ghost" name="decision" value="deny">%s</button></form>',
                 $this->t('consent.wants', ['%client%' => Config::CLIENTS[$client]['name'], '%site%' => $this->config->siteName()]),
                 $this->t('consent.id'), $this->e($client), $this->t('consent.redirect'), $this->e((string) $host), $this->t('consent.user'), $this->e($user->username),
                 '<p class="warn">'.$this->t($local ? 'consent.local' : 'consent.self').'</p>',
                 $this->e($this->csrf->getDefaultTokenValue()),
-                $this->t('scope.write'), $this->t('scope.write_help'), $this->t('scope.read'), $this->t('consent.never'), $this->t('consent.allow'), $this->t('consent.deny'),
+                $canWrite ? \sprintf('<label><input type="radio" name="scope" value="write" checked> <span><strong>%s</strong><br>%s</span></label>', $this->t('scope.write'), $this->t($user->isAdmin ? 'scope.write_help' : 'scope.write_user')) : '',
+                $canWrite ? '' : ' checked', $this->t('scope.read'), $this->t('consent.never'), $this->t('consent.allow'), $this->t('consent.deny'),
             ), 200, $redirect);
         }
 
@@ -147,7 +149,7 @@ final class ClaudeOAuthController
         $code = $this->tokens->issue('ac', time() + Config::CODE_TTL, [
             'user' => (int) $user->id,
             'client' => $client,
-            'scope' => 'write' === $request->request->get('scope') ? Config::READ.' '.Config::WRITE : Config::READ,
+            'scope' => $canWrite && 'write' === $request->request->get('scope') ? Config::READ.' '.Config::WRITE : Config::READ,
             'data' => ['redirect' => $redirect, 'challenge' => $challenge, 'cred' => $this->config->credentials($user)],
         ]);
         $this->contaoAccessLogger->info(\sprintf('Claude-Zugang: "%s" hat %s verbunden', $user->username, Config::CLIENTS[$client]['name']));
@@ -169,6 +171,22 @@ final class ClaudeOAuthController
         return $response;
     }
 
+    /** Abmelden nach RFC 7009. Wer den Schlüssel kennt, darf ihn sperren; die Antwort verrät nicht, ob es ihn gab. */
+    #[Route('/claude-mcp/revoke', name: 'claude_mcp_revoke', defaults: ['_token_check' => false], methods: ['POST'], priority: 100)]
+    public function revoke(Request $request): Response
+    {
+        $this->assertAvailable($request);
+        $token = $request->request->getString('token');
+
+        if ($row = $this->tokens->find('rt', $token) ?? $this->tokens->find('at', $token)) {
+            $this->tokens->revokeFamily($row['family']);
+        } else {
+            $this->throttle->hit('token', (string) $request->getClientIp(), 60);
+        }
+
+        return new Response('', 200, ['Cache-Control' => 'no-store']);
+    }
+
     private function grant(Request $request): JsonResponse
     {
         $p = $request->request;
@@ -187,52 +205,6 @@ final class ClaudeOAuthController
             'refresh_token' => $this->refresh($request, $client),
             default => $this->tokenError('unsupported_grant_type'),
         };
-    }
-
-    #[Route('%contao.backend.route_prefix%/claude-mcp', name: 'claude_mcp_manage', defaults: ['_scope' => 'backend'], methods: ['GET', 'POST'], priority: 100)]
-    public function manage(Request $request): Response
-    {
-        $user = $this->requireAdmin();
-
-        if ($request->isMethod('POST')) {
-            $this->assertCsrf($request);
-            $action = $request->request->getString('action');
-
-            match (true) {
-                'off' === $action => $this->config->setEnabled(false),
-                'on' === $action => $this->config->setEnabled(true),
-                'all' === $action => $this->tokens->revokeAll(),
-                1 === preg_match('/^[0-9a-f]{32}$/D', $action) => $this->tokens->revokeFamily($action),
-                default => null,
-            };
-            $this->contaoAccessLogger->info(\sprintf('Claude-Zugang: "%s" Aktion "%s"', $user->username, $action));
-
-            return new RedirectResponse($request->getPathInfo(), 303);
-        }
-
-        $rows = '';
-
-        foreach ($this->tokens->connections() as $c) {
-            $rows .= \sprintf('<li><strong>%s</strong><br>%s · %s<br><button class="btn ghost" name="action" value="%s">%s</button></li>',
-                $this->e(Config::CLIENTS[$c['client']]['name'] ?? $c['client']), $this->t(str_contains($c['scope'], Config::WRITE) ? 'scope.write' : 'scope.read'),
-                $this->t('manage.since', ['%date%' => date('Y-m-d H:i', (int) $c['started']), '%user%' => (string) $c['username'], '%renewed%' => date('Y-m-d H:i', (int) $c['renewed'])]),
-                $this->e($c['family']), $this->t('manage.disconnect'));
-        }
-
-        $on = $this->config->isEnabled();
-        $hint = $this->config->isOwnHost($request) ? '' : '<p class="warn">'.$this->t('manage.host').'</p>';
-
-        foreach ($this->missingFolders() as $folder) {
-            $hint .= '<p class="warn">'.$this->t('manage.folder', ['%folder%' => $folder]).'</p>';
-        }
-
-        return $this->page($this->t('menu'), \sprintf(
-            '<p>%s: <strong>%s</strong></p>%s<p>%s:<br><code>%s</code></p><form method="post"><input type="hidden" name="REQUEST_TOKEN" value="%s"><ul>%s</ul>
-            <p><button class="btn%s" name="action" value="%s">%s</button> <button class="btn ghost" name="action" value="all">%s</button></p></form><p><a href="%s">%s</a></p>',
-            $this->t('manage.status'), $this->t($on ? 'manage.on' : 'manage.off'), $hint, $this->t('manage.address'), $this->e($this->config->resource()), $this->e($this->csrf->getDefaultTokenValue()),
-            $rows ?: '<li>'.$this->t('manage.none').'</li>', $on ? ' danger' : '', $on ? 'off' : 'on', $this->t($on ? 'manage.turn_off' : 'manage.turn_on'), $this->t('manage.all'),
-            $this->e($this->urls->generate('contao_backend')), $this->t('manage.back'),
-        ));
     }
 
     private function exchangeCode(Request $request, string $client): JsonResponse
@@ -287,7 +259,7 @@ final class ClaudeOAuthController
             }
 
             try {
-                $this->content->activeAdmin((int) $row['user'], (string) ($row['data']['cred'] ?? ''));
+                $this->content->activeUser((int) $row['user'], (string) ($row['data']['cred'] ?? ''));
             } catch (ToolError) {
                 $this->tokens->revokeFamily($row['family']);
 
@@ -326,12 +298,12 @@ final class ClaudeOAuthController
         return new JsonResponse(['error' => $error], $status, ['Cache-Control' => 'no-store']);
     }
 
-    private function requireAdmin(): BackendUser
+    private function requireUser(): BackendUser
     {
         $user = $this->security->getUser();
 
-        if (!$user instanceof BackendUser || !$user->isAdmin || !$this->security->isGranted('ROLE_ADMIN') || $this->security->isGranted('IS_IMPERSONATOR')) {
-            throw new AccessDeniedHttpException('Nur für Administratoren.');
+        if (!$user instanceof BackendUser || $this->security->isGranted('IS_IMPERSONATOR') || !$this->access->allows($user, 'connect')) {
+            throw new AccessDeniedHttpException('Der Claude-Zugang ist für diesen Benutzer nicht freigegeben.');
         }
 
         return $user;
@@ -356,12 +328,6 @@ final class ClaudeOAuthController
         $params['iss'] = $this->config->resource();
 
         return new RedirectResponse($redirect.'?'.http_build_query(array_filter($params, static fn ($v) => '' !== $v), '', '&', PHP_QUERY_RFC3986), 303, ['Cache-Control' => 'no-store']);
-    }
-
-    /** Gesperrte Ordner, die es nicht gibt: vermutlich ein Schreibfehler, der Schutz liefe ins Leere. */
-    private function missingFolders(): array
-    {
-        return array_filter($this->blockedFolders, fn ($folder) => !is_dir($this->projectDir.'/'.$folder));
     }
 
     /** Übersetzter Text, fertig für HTML. */

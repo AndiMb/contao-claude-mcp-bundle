@@ -1,6 +1,6 @@
 """Ende-zu-Ende-Test des MCP-Servers gegen das Wegwerf-Contao (tests/mcp-docker/start.sh).
 Aufruf: python -I -m pytest tests/test_mcp.py"""
-import base64, hashlib, html, io, json, re, secrets, subprocess, time
+import base64, hashlib, html, io, json, os, re, secrets, subprocess, time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest, requests, urllib3.util.connection
@@ -8,7 +8,10 @@ import socket
 
 urllib3.util.connection.allowed_gai_family = lambda: socket.AF_INET  # Docker lauscht nur auf 127.0.0.1
 
-B = "http://localhost:8099"
+# Welches Wegwerf-Contao, siehe PORT in start.sh
+PORT = os.environ.get("PORT", "8099")
+WEBC, DBC = f"cmcp{PORT}-web", f"cmcp{PORT}-db"
+B = "http://localhost:" + PORT
 RES = B + "/claude-mcp"
 WEB = "https://claude.ai/oauth/mcp-oauth-client-metadata"
 CODE = "https://claude.ai/oauth/claude-code-client-metadata"
@@ -16,7 +19,7 @@ CB = "https://claude.ai/api/mcp/auth_callback"
 
 
 def sql(q):
-    r = subprocess.run(["docker", "exec", "cmcp-db", "mariadb", "-uroot", "-ptest", "contao", "-N", "-B", "-e", q], capture_output=True, text=True, encoding="utf8")
+    r = subprocess.run(["docker", "exec", DBC, "mariadb", "-uroot", "-ptest", "contao", "-N", "-B", "-e", q], capture_output=True, text=True, encoding="utf8")
     assert r.returncode == 0, r.stderr
     return r.stdout.strip()
 
@@ -515,7 +518,7 @@ def jpeg():
 
 
 def test_upload(mcp, site):
-    subprocess.run(["docker", "exec", "-u", "www-data", "cmcp-web", "sh", "-c", "mkdir -p files/bilder && cd /var/www/html && php vendor/bin/contao-console contao:filesync"], cwd=None, env={**__import__("os").environ, "MSYS_NO_PATHCONV": "1"}, check=True, capture_output=True)
+    subprocess.run(["docker", "exec", "-u", "www-data", WEBC, "sh", "-c", "mkdir -p files/bilder && cd /var/www/html && php vendor/bin/contao-console contao:filesync"], cwd=None, env={**__import__("os").environ, "MSYS_NO_PATHCONV": "1"}, check=True, capture_output=True)
     link = mcp("create_upload_link", folder="files/bilder")["link"]
     page = requests.get(link)
     assert page.ok and "script-src 'sha256-" in page.headers["Content-Security-Policy"]
@@ -523,11 +526,11 @@ def test_upload(mcp, site):
     assert r.ok, r.text
     path = r.json()["path"]
     assert path.startswith("files/bilder/foto-chor") and path.endswith(".jpg")
-    data = subprocess.run(["docker", "exec", "-w", "/var/www/html", "cmcp-web", "cat", path], capture_output=True).stdout
+    data = subprocess.run(["docker", "exec", "-w", "/var/www/html", WEBC, "cat", path], capture_output=True).stdout
     from PIL import Image
     assert b"GEHEIMKAMERA" not in data and Image.open(io.BytesIO(data)).size == (2560, 1280)
     assert requests.post(link, files={"file": ("Foto Chor.jpg", jpeg())}).json()["path"] != path, "nichts überschreiben"
-    for name, body in (("a.php", b"<?php echo 1;"), ("a.jpg", b"<?php echo 1;"), ("a.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>"), ("a.jpg", b"\xff\xd8\xff\xe0<?php")):
+    for name, body in (("a.php", b"<?php echo 1;"), ("a.jpg", b"<?php echo 1;"), ("a.svg", b"<html><script>1</script></html>"), ("a.html", b"<p>x</p>"), ("a.jpg", b"\xff\xd8\xff\xe0<?php")):
         assert requests.post(link, files={"file": (name, body)}).status_code == 422
     assert requests.get(link[:-1] + ("A" if link[-1] != "A" else "B")).status_code == 404
     v, r = mcp.approve("update_file_texts", path=path, language="de", texts={"alt": 'Chor "auf" der Bühne', "caption": "Foto: <em>X</em>"})
@@ -546,7 +549,7 @@ def test_folders(mcp, site, folder):
     mcp.fail("create_upload_link", folder=folder)
 
 
-@pytest.mark.parametrize("url", ["http://example.org/a.jpg", "https://127.0.0.1/a.jpg", "https://localhost/a", "https://169.254.169.254/x", "https://[::1]/x", "file:///etc/passwd", "https://u:p@example.org/a.jpg", "https://cmcp-db/x"])
+@pytest.mark.parametrize("url", ["http://example.org/a.jpg", "https://127.0.0.1/a.jpg", "https://localhost/a", "https://169.254.169.254/x", "https://[::1]/x", "file:///etc/passwd", "https://u:p@example.org/a.jpg", f"https://{DBC}/x"])
 def test_import_blocks_internal(mcp, url, site):
     before = sql("SELECT COUNT(*) FROM tl_files")
     err, t = mcp.raw("import_file", url=url, folder="files/bilder")
@@ -676,7 +679,7 @@ def test_f13_png_metadata(mcp, site):
     from PIL import Image, PngImagePlugin
     b = io.BytesIO(); i = PngImagePlugin.PngInfo(); i.add_text("Comment", "GEHEIM"); Image.new("RGBA", (50, 40), (0, 128, 0, 100)).save(b, "PNG", pnginfo=i)
     p = requests.post(mcp("create_upload_link", folder="files/bilder")["link"], files={"file": ("t.png", b.getvalue())}).json()["path"]
-    data = subprocess.run(["docker", "exec", "-w", "/var/www/html", "cmcp-web", "cat", p], capture_output=True).stdout
+    data = subprocess.run(["docker", "exec", "-w", "/var/www/html", WEBC, "cat", p], capture_output=True).stdout
     assert b"GEHEIM" not in data and abs(Image.open(io.BytesIO(data)).getpixel((5, 5))[3] - 100) < 3
 
 
@@ -757,7 +760,7 @@ def test_superseded_refresh_token_reveals_theft(browser):
 
 
 def test_uploads_in_root_are_hidden(mcp, site):
-    run = lambda c: subprocess.run(["docker", "exec", "-w", "/var/www/html", "cmcp-web", "sh", "-c", c], check=True, capture_output=True)
+    run = lambda c: subprocess.run(["docker", "exec", "-w", "/var/www/html", WEBC, "sh", "-c", c], check=True, capture_output=True)
     run("echo x > files/einsendung.txt; php vendor/bin/contao-console contao:filesync")
     listed = lambda: [d["path"] for d in mcp("list_files", folder="files")["dateien"]]
     assert "files/einsendung.txt" in listed()
@@ -924,7 +927,7 @@ def test_approval_waits_for_concurrent_save(mcp, site):
     p, a, c = new_page(mcp, site, "Gleichzeitig", live=False)
     ch = [edit(mcp, c, "<p>Claude</p>")]
     code = mcp("apply_changes", changes=ch)["approval_code"]
-    other = subprocess.Popen(["docker", "exec", "cmcp-db", "mariadb", "-uroot", "-ptest", "contao", "-e", f"BEGIN; UPDATE tl_content SET text='<p>Mensch</p>' WHERE id={c}; SELECT SLEEP(3); COMMIT"], stdout=subprocess.DEVNULL)
+    other = subprocess.Popen(["docker", "exec", DBC, "mariadb", "-uroot", "-ptest", "contao", "-e", f"BEGIN; UPDATE tl_content SET text='<p>Mensch</p>' WHERE id={c}; SELECT SLEEP(3); COMMIT"], stdout=subprocess.DEVNULL)
     for _ in range(40):  # erst weiter, wenn der andere den Eintrag wirklich gesperrt hat
         if not sql(f"SELECT id FROM tl_content WHERE id={c} FOR UPDATE SKIP LOCKED"):
             break
@@ -1005,7 +1008,7 @@ def test_check_images(mcp, site):
     assert sorted(h["id"] for h in hits) == [c, g] and hits[0]["dateien"] == [path] and found(mcp, p, "bilder") == []
     mcp.approve("update_file_texts", path=path, language="de", texts={"alt": "Chor"})
     assert found(mcp, p, "bilder_ohne_alternativtext", "hinweise") == []
-    subprocess.run(["docker", "exec", "-w", "/var/www/html", "cmcp-web", "rm", path], check=True)
+    subprocess.run(["docker", "exec", "-w", "/var/www/html", WEBC, "rm", path], check=True)
     assert sorted(h["id"] for h in found(mcp, p, "bilder")) == [c, g]
     sql(f"DELETE FROM tl_files WHERE path='{path}'")
     assert sorted(h["id"] for h in found(mcp, p, "bilder")) == [c, g]
@@ -1033,7 +1036,7 @@ def test_check_whole_site_changes_nothing(mcp, site):
 # ------------------------------------------------------------ Dateien verwalten
 
 def shell(cmd):
-    r = subprocess.run(["docker", "exec", "-u", "www-data", "-w", "/var/www/html", "cmcp-web", "sh", "-c", cmd], capture_output=True, text=True, encoding="utf8")
+    r = subprocess.run(["docker", "exec", "-u", "www-data", "-w", "/var/www/html", WEBC, "sh", "-c", cmd], capture_output=True, text=True, encoding="utf8")
     assert r.returncode == 0, r.stderr + r.stdout
     return r.stdout.strip()
 
@@ -1125,12 +1128,12 @@ def test_path_references_block_move_and_delete(mcp, site):
 def test_template_and_css_references_block(mcp, site, place):
     a, f = picture(mcp), new_folder(mcp)
     shell(f"mkdir -p templates 2>/dev/null; echo 'url({a.split('/')[-1]})' > {place}") if place.startswith("files") else subprocess.run(
-        ["docker", "exec", "-w", "/var/www/html", "cmcp-web", "sh", "-c", f"mkdir -p templates && echo '{a}' > {place}"], check=True)
+        ["docker", "exec", "-w", "/var/www/html", WEBC, "sh", "-c", f"mkdir -p templates && echo '{a}' > {place}"], check=True)
     try:
         assert place in mcp.fail("delete_files", paths=[a])
         assert place in mcp.fail("move_files", paths=[a], folder=f)
     finally:
-        subprocess.run(["docker", "exec", "-w", "/var/www/html", "cmcp-web", "rm", place], check=True)
+        subprocess.run(["docker", "exec", "-w", "/var/www/html", WEBC, "rm", place], check=True)
 
 
 def test_delete_files(mcp, site):
@@ -1215,7 +1218,7 @@ def test_25_files_in_time(mcp, site):
 
 @pytest.mark.parametrize("path", ["files/theme/geheim.jpg", "files/bilder", "files/cmcp.css", "files/bilder/../../var/x.jpg", "files/bilder/.public", "templates/a.jpg"])
 def test_file_tools_reject(mcp, site, path):
-    subprocess.run(["docker", "exec", "-w", "/var/www/html", "cmcp-web", "sh", "-c", "echo x > files/cmcp.css; echo x > files/theme/geheim.jpg; php vendor/bin/contao-console contao:filesync -q; chown -R www-data:www-data files var"], check=True)
+    subprocess.run(["docker", "exec", "-w", "/var/www/html", WEBC, "sh", "-c", "echo x > files/cmcp.css; echo x > files/theme/geheim.jpg; php vendor/bin/contao-console contao:filesync -q; chown -R www-data:www-data files var"], check=True)
     f = new_folder(mcp)
     assert "Werkzeug" not in mcp.fail("delete_files", paths=[path])
     assert "Werkzeug" not in mcp.fail("move_files", paths=[path], folder=f)
@@ -1466,7 +1469,7 @@ def test_english(browser, mcp):
 
 @pytest.mark.parametrize("bad", ["extra_fields: {tl_form: [recipient]}", "extra_fields: {tl_user: [username]}", "form_tables: [tl_user]", "form_tables: ['tl_*']", "form_tables: ['tl_mem*']", "form_tables: [\"*\"]", "form_tables: [tl_nc_language]", "form_tables: [messenger_messages]", "extra_types: {tl_module: [registration]}", "blocked_folders: [templates]", "blocked_folders: [files//theme]", "blocked_folders: [files/./theme]", "blocked_folders: [files/x/../theme]", "blocked_folders: [\"files/theme \"]", "extra_types: {tl_module: [subscribe]}", "extra_types: {tl_content: [close_account]}", "extra_fields: {tl_module: [showProtected]}", "base_url: http://example.org"])
 def test_dangerous_config_rejected(bad):
-    run = lambda *c: subprocess.run(["docker", "exec", "-i", "-w", "/var/www/html", "cmcp-web", "sh", "-c", *c], capture_output=True, text=True, encoding="utf8")
+    run = lambda *c: subprocess.run(["docker", "exec", "-i", "-w", "/var/www/html", WEBC, "sh", "-c", *c], capture_output=True, text=True, encoding="utf8")
     run("cp config/config.yaml /tmp/c.yaml")
     try:
         run(f"printf 'contao_claude_mcp:\n    {bad}\n' > config/config.yaml")
@@ -1477,7 +1480,7 @@ def test_dangerous_config_rejected(bad):
 
 
 def test_fixed_base_url_needs_https():
-    run = lambda c: subprocess.run(["docker", "exec", "-w", "/var/www/html", "cmcp-web", "sh", "-c", c], capture_output=True)
+    run = lambda c: subprocess.run(["docker", "exec", "-w", "/var/www/html", WEBC, "sh", "-c", c], capture_output=True)
     clear = "; php vendor/bin/contao-console cache:clear -q; chown -R www-data:www-data var; apachectl graceful"
     try:
         run("cp config/config.yaml /tmp/c.yaml; printf 'contao_claude_mcp:\\n    base_url: https://localhost\\n' > config/config.yaml" + clear)

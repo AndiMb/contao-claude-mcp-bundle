@@ -14,7 +14,7 @@ final class Schema
      * ("!" = umgekehrt), can: create, copy, move, delete.
      */
     public const TYPES = [
-        'page' => ['table' => 'tl_page', 'do' => 'page', 'title' => 'title', 'parents' => ['page'], 'sorted' => true, 'live' => 'published', 'can' => ['create', 'copy', 'move', 'delete'], 'label' => 'Seite'],
+        'page' => ['table' => 'tl_page', 'do' => 'page', 'title' => 'title', 'parents' => ['page'], 'sorted' => true, 'live' => 'published', 'can' => ['create', 'copy', 'move', 'delete'], 'tree' => true, 'label' => 'Seite'],
         'article' => ['table' => 'tl_article', 'do' => 'article', 'title' => 'title', 'parents' => ['page'], 'sorted' => true, 'live' => 'published', 'can' => ['create', 'copy', 'move', 'delete'], 'label' => 'Artikel'],
         'content' => ['table' => 'tl_content', 'do' => 'article', 'title' => 'headline', 'parents' => ['article', 'news', 'event', 'content'], 'sorted' => true, 'live' => '!invisible', 'can' => ['create', 'copy', 'move', 'delete'], 'label' => 'Inhaltselement'],
         'news' => ['table' => 'tl_news', 'do' => 'news', 'title' => 'headline', 'parents' => ['news_archive'], 'sorted' => false, 'live' => 'published', 'can' => ['create', 'copy', 'move', 'delete'], 'label' => 'Nachricht'],
@@ -29,6 +29,11 @@ final class Schema
         'notification' => ['table' => 'tl_nc_notification', 'do' => 'nc_notifications', 'title' => 'title', 'parents' => [], 'sorted' => false, 'live' => null, 'can' => ['copy'], 'label' => 'Benachrichtigung'],
         'notification_message' => ['table' => 'tl_nc_message', 'do' => 'nc_notifications', 'title' => 'title', 'parents' => ['notification'], 'sorted' => true, 'live' => 'published', 'can' => [], 'label' => 'Nachricht einer Benachrichtigung'],
         'notification_text' => ['table' => 'tl_nc_language', 'do' => 'nc_notifications', 'title' => 'email_subject', 'parents' => ['notification_message'], 'sorted' => false, 'live' => null, 'can' => [], 'label' => 'Mailtext'],
+        'faq_category' => ['table' => 'tl_faq_category', 'do' => 'faq', 'title' => 'title', 'parents' => [], 'sorted' => false, 'live' => null, 'can' => ['create'], 'label' => 'FAQ-Kategorie'],
+        'faq' => ['table' => 'tl_faq', 'do' => 'faq', 'title' => 'question', 'parents' => ['faq_category'], 'sorted' => true, 'live' => 'published', 'can' => ['create', 'copy', 'move', 'delete'], 'label' => 'Häufige Frage'],
+        // Newsletter lassen sich vorbereiten. Versand, Absender und Empfänger bleiben im Backend.
+        'newsletter_channel' => ['table' => 'tl_newsletter_channel', 'do' => 'newsletter', 'title' => 'title', 'parents' => [], 'sorted' => false, 'live' => null, 'can' => [], 'readonly' => true, 'label' => 'Newsletter-Verteiler'],
+        'newsletter' => ['table' => 'tl_newsletter', 'do' => 'newsletter', 'title' => 'subject', 'parents' => ['newsletter_channel'], 'sorted' => false, 'live' => null, 'can' => ['create', 'copy', 'delete'], 'label' => 'Newsletter'],
         // Nur lesbar, damit Module und Layouts zugeordnet werden können
         'theme' => ['table' => 'tl_theme', 'do' => 'themes', 'title' => 'name', 'parents' => [], 'sorted' => false, 'live' => null, 'can' => [], 'readonly' => true, 'label' => 'Theme'],
     ];
@@ -46,6 +51,10 @@ final class Schema
         'tl_news_archive' => 'title jumpTo',
         'tl_calendar_events' => 'title featured alias author addTime startTime endTime startDate endDate pageTitle robots description canonicalLink location address teaser IMG recurring repeatEach recurrences addEnclosure enclosure source linkText jumpTo articleId url target cssClass searchIndexer published start stop noComments',
         'tl_calendar' => 'title jumpTo',
+        'tl_faq_category' => 'title headline jumpTo',
+        'tl_faq' => 'question alias author pageTitle robots description answer IMG addEnclosure enclosure noComments published',
+        'tl_newsletter_channel' => 'title jumpTo',
+        'tl_newsletter' => 'subject alias preheader content text',
         'tl_form' => 'title alias jumpTo confirmation customTpl novalidate attributes formID ajax subject targetTable nc_notification',
         'tl_form_field' => 'type label name text html options mandatory rgxp placeholder help customRgxp errorMsg minlength maxlength minval maxval step size multiple mSize class value accesskey fSize customTpl slabel imageSubmit singleSRC altchaAuto altchaHideLogo altchaHideFooter altchaFloating autocomplete invisible leadStore',
         'tl_nc_notification' => 'title',
@@ -67,12 +76,15 @@ final class Schema
 
     /** Tabellen von Contao und verbreiteten Erweiterungen. In sie darf nie ein Formular schreiben, das Claude eingestellt hat. */
     private const SYSTEM_TABLES = [
-        'tl_article', 'tl_calendar', 'tl_calendar_events', 'tl_calendar_feed', 'tl_claude_mcp', 'tl_comments', 'tl_comments_notify', 'tl_content', 'tl_crawl_queue', 'tl_cron_job', 'tl_faq', 'tl_faq_category',
+        'tl_article', 'tl_calendar', 'tl_calendar_events', 'tl_calendar_feed', 'tl_claude_mcp_log', 'tl_claude_mcp', 'tl_comments', 'tl_comments_notify', 'tl_content', 'tl_crawl_queue', 'tl_cron_job', 'tl_faq', 'tl_faq_category',
         'tl_favorites', 'tl_files', 'tl_form', 'tl_form_field', 'tl_image_size', 'tl_image_size_item', 'tl_job', 'tl_layout', 'tl_lead', 'tl_lead_data', 'tl_lead_export', 'tl_log', 'tl_member', 'tl_member_group',
         'tl_message_queue', 'tl_module', 'tl_nc_gateway', 'tl_nc_language', 'tl_nc_message', 'tl_nc_notification', 'tl_news', 'tl_news_archive', 'tl_news_feed', 'tl_newsletter', 'tl_newsletter_channel',
         'tl_newsletter_deny_list', 'tl_newsletter_recipients', 'tl_opt_in', 'tl_opt_in_related', 'tl_page', 'tl_preview_link', 'tl_remember_me', 'tl_rocksolid_slide', 'tl_rocksolid_slider', 'tl_search',
         'tl_search_index', 'tl_search_term', 'tl_session', 'tl_style', 'tl_style_sheet', 'tl_templates', 'tl_theme', 'tl_trusted_device', 'tl_undo', 'tl_user', 'tl_user_group', 'tl_version', 'tl_workflow',
     ];
+
+    /** Als Ziel von Formularen gesperrt, zum Bearbeiten aber freigebbar. */
+    private const OPTIONAL_TABLES = ['tl_rocksolid_slide', 'tl_rocksolid_slider'];
 
     private const BLOCKED_TYPES = [
         'tl_content' => ['unfiltered_html', 'php', 'login', 'lostPassword', 'closeAccount', 'personalData', 'registration', 'comments', 'template', 'close_account', 'change_password', 'lost_password', 'personal_data', 'two_factor', 'manage_passkeys'],
@@ -90,7 +102,8 @@ final class Schema
     /** Auch über extra_types nie erreichbar: Anmeldung, Mitgliederdaten, freier Code, beliebige Tabellen. */
     public const NEVER_TYPES = ['unfiltered_html', 'php', 'template', 'login', 'logout', 'lostPassword', 'closeAccount', 'personalData', 'registration', 'changePassword', 'two_factor', 'close_account', 'change_password', 'lost_password', 'personal_data', 'manage_passkeys', 'subscribe', 'unsubscribe', 'comments', 'listing', 'upload', 'password', 'error_401', 'error_403'];
 
-    private const BUNDLES = ['news' => 'ContaoNewsBundle', 'news_archive' => 'ContaoNewsBundle', 'event' => 'ContaoCalendarBundle', 'calendar' => 'ContaoCalendarBundle',
+    private const BUNDLES = ['faq' => 'ContaoFaqBundle', 'faq_category' => 'ContaoFaqBundle', 'newsletter' => 'ContaoNewsletterBundle', 'newsletter_channel' => 'ContaoNewsletterBundle',
+        'news' => 'ContaoNewsBundle', 'news_archive' => 'ContaoNewsBundle', 'event' => 'ContaoCalendarBundle', 'calendar' => 'ContaoCalendarBundle',
         'notification' => 'Terminal42NotificationCenterBundle', 'notification_message' => 'Terminal42NotificationCenterBundle', 'notification_text' => 'Terminal42NotificationCenterBundle'];
 
     public const BLOCKED_INPUTS = ['password', 'chmod', 'cud', 'upload'];
@@ -99,8 +112,10 @@ final class Schema
     public static function types(): array
     {
         $installed = System::getContainer()->getParameter('kernel.bundles');
+        $types = array_filter(self::TYPES, static fn ($type) => !isset(self::BUNDLES[$type]) || isset($installed[self::BUNDLES[$type]]), ARRAY_FILTER_USE_KEY) + ExtensionTables::types();
+        $types['content']['parents'] = [...$types['content']['parents'], ...ExtensionTables::withContent()];
 
-        return array_filter(self::TYPES, static fn ($type) => !isset(self::BUNDLES[$type]) || isset($installed[self::BUNDLES[$type]]), ARRAY_FILTER_USE_KEY);
+        return $types;
     }
 
     public static function type(string $type): array
@@ -122,6 +137,11 @@ final class Schema
     public static function isBlocked(string $table, string $field): bool
     {
         $dca = $GLOBALS['TL_DCA'][$table]['fields'][$field] ?? null;
+
+        if (isset(ExtensionTables::types()[$table])) {
+            return ExtensionTables::isBlocked($dca, $field);
+        }
+
         $allowed = explode(' ', str_replace('IMG', self::IMAGE_FIELDS, self::FIELDS[$table] ?? ''));
         $extra = System::getContainer()->getParameter('contao_claude_mcp.extra_fields')[$table] ?? [];
 
@@ -186,6 +206,28 @@ final class Schema
     public static function isSafeFormPattern(string $pattern): bool
     {
         return 1 === preg_match('~^tl_[a-z0-9_]+\*?$~D', $pattern) && !array_filter(self::SYSTEM_TABLES, static fn ($table) => fnmatch($pattern, $table));
+    }
+
+    /** Tabellen anderer Erweiterungen: wie bei Formularen, zusätzlich ein einzelnes * für alle. */
+    public static function isSafeTablePattern(string $pattern): bool
+    {
+        return '*' === $pattern || self::isSafeFormPattern($pattern) || \in_array($pattern, self::OPTIONAL_TABLES, true);
+    }
+
+    /** Hat der Betreiber diese Tabelle einer Erweiterung freigegeben? */
+    public static function isExtensionTable(string $table): bool
+    {
+        if (\in_array($table, array_diff(self::SYSTEM_TABLES, self::OPTIONAL_TABLES), true)) {
+            return false;
+        }
+
+        return (bool) array_filter(System::getContainer()->getParameter('contao_claude_mcp.tables'), static fn ($pattern) => fnmatch($pattern, $table));
+    }
+
+    /** Gehört die Tabelle zu Contao oder wird sie aus Sicherheitsgründen nie angeboten? */
+    public static function isSystemTable(string $table): bool
+    {
+        return \in_array($table, array_diff(self::SYSTEM_TABLES, self::OPTIONAL_TABLES), true);
     }
 
     public static function assertInput(array $dca, string $field, mixed $value): void
