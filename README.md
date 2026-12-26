@@ -17,7 +17,7 @@ Bearbeite deine Contao-Website im Gespräch mit Claude: in Claude Code, der Desk
 - Suchen, Vorschaulinks, Datenbanksicherung, frühere Fassungen, Papierkorb
 
 ## Was bewusst nicht geht
-Benutzer, Mitglieder, Zugriffsschutz, Domains, Templates, freies HTML und PHP, Systemeinstellungen, Mail-Empfänger und Datenablage von Formularen, Dateien überschreiben, andere Dateien als Bilder und PDF, Ordner verschieben oder löschen.
+Benutzer, Mitglieder, Zugriffsschutz, Domains, Templates, freies HTML und PHP, Systemeinstellungen, Empfänger und Absender von Mails, Einschalten der Datenablage von Formularen, Dateien überschreiben, andere Dateien als Bilder und PDF, Ordner verschieben oder löschen.
 
 ## Schutz
 - Verbinden können sich nur Contao-Administratoren mit Zwei-Faktor-Anmeldung und nur die Claude-Apps und Claude Code.

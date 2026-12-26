@@ -23,6 +23,11 @@ Bündeln lassen sich Textänderungen, Veröffentlichen und Ausblenden, Verschieb
 - **Löschen:** nur Bilder und PDF, die nirgends mehr verwendet werden, auch nicht in unsichtbaren Inhalten. Setzt ein Template einen Dateinamen erst aus Teilen zusammen, erkennt die Prüfung das nicht.
 - **Zurückholen:** Gelöschte Dateien liegen 30 Tage unter `var/claude-mcp-trash/`. Von dort holt sie der Betreiber per SSH oder FTP zurück; Bildtexte müssen neu eingetragen werden. Endgültig entfernt werden sie beim nächsten Löschen nach Ablauf der Frist. Wer eine Datei sofort ganz entfernen muss, löscht sie dort selbst. Verkleinerte Fassungen unter `assets/images/` bleiben wie beim Löschen im Backend liegen, bis der Bildcache geleert wird.
 
+## Formulare und Bestätigungsmails
+„Kopiere das Anmeldeformular und die Bestätigungsmail für 2027 und passe die Fristen an.“ Die Kopie einer Benachrichtigung behält Empfänger und Absender, ihre Nachrichten sind zunächst nicht veröffentlicht. Danach ändert Claude Betreff und Text und ordnet sie dem Formular zu. Empfänger, Absender, Anhänge und die Mails zu Anmeldung, Passwort und Newsletter lassen sich nur im Backend ändern.
+
+Speichert ein Formular seine Eingaben in einer Tabelle, kann Claude nur Tabellen auswählen, die unter `form_tables` stehen. Die Tabelle selbst legt Claude nicht an.
+
 ## Website prüfen
 „Prüfe die Website“ oder „Prüfe die Seite Aktuelles mit allen Unterseiten“. Claude nennt dann:
 - **Fehler:** Links auf Seiten, Artikel, Nachrichten, Termine oder Dateien, die es nicht gibt oder die nicht veröffentlicht sind; fehlende Bilder; sichtbare Seiten ohne sichtbaren Artikel
@@ -54,6 +59,9 @@ contao_claude_mcp:
     # Felder weiterer Erweiterungen freigeben
     extra_fields:
         tl_news: [mein_feld]
+
+    # Eigene Tabellen, in die Formulare speichern dürfen. Ein * ist nur am Ende erlaubt.
+    form_tables: ['tl_anmeldung_*']
 
     # Weitere Modul- und Seitenarten freigeben
     extra_types:
