@@ -41,6 +41,14 @@ final class McpTable extends DC_Table
         return '';
     }
 
+    /** Manche Auswahllisten (z. B. Vorlagen) lesen den Datensatz hier statt über getCurrentRecord(). */
+    public function withActiveRecord(): static
+    {
+        $this->objActiveRecord = (object) $this->getCurrentRecord();
+
+        return $this;
+    }
+
     /** Felder, die im Backend für diesen Datensatz gerade sichtbar wären. */
     public function visibleFields(): array
     {

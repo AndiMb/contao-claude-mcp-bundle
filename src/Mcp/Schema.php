@@ -74,7 +74,7 @@ final class Schema
 
     private const BUNDLES = ['news' => 'ContaoNewsBundle', 'news_archive' => 'ContaoNewsBundle', 'event' => 'ContaoCalendarBundle', 'calendar' => 'ContaoCalendarBundle'];
 
-    private const BLOCKED_INPUTS = ['password', 'chmod', 'cud', 'upload'];
+    public const BLOCKED_INPUTS = ['password', 'chmod', 'cud', 'upload'];
 
     /** Inhaltstypen, deren Erweiterung installiert ist. */
     public static function types(): array
@@ -123,9 +123,12 @@ final class Schema
     {
         $type = (string) $type;
 
-        // Custom Elements legen alle Angaben in einem Feld ab, das beim Speichern ohne ihr Formular verloren ginge.
-        if (str_starts_with($type, 'rsce_')) {
-            throw new ToolError('Elemente aus RockSolid Custom Elements lassen sich nur im Backend bearbeiten.');
+        if (ThemeElement::is($type)) {
+            if (null === ThemeElement::fields($table, $type)) {
+                throw new ToolError(\sprintf('Für „%s“ gibt es an dieser Stelle keine Vorlage aus RockSolid Custom Elements. Bitte im Backend bearbeiten.', $type));
+            }
+
+            return;
         }
 
         $extra = System::getContainer()->getParameter('contao_claude_mcp.extra_types')[$table] ?? [];
@@ -140,13 +143,16 @@ final class Schema
 
     public static function assertValue(string $table, string $field, mixed $value): void
     {
-        $dca = $GLOBALS['TL_DCA'][$table]['fields'][$field] ?? [];
+        self::assertInput($GLOBALS['TL_DCA'][$table]['fields'][$field] ?? [], $field, $value);
+        'type' === $field && self::assertType($table, $value);
+    }
 
+    public static function assertInput(array $dca, string $field, mixed $value): void
+    {
         if (\is_array($value) && !($dca['eval']['multiple'] ?? false) && \in_array($dca['inputType'] ?? '', ['select', 'radio', 'text', 'textarea', 'checkbox'], true)) {
             throw new ToolError($field.': Hier ist nur ein einzelner Wert erlaubt.');
         }
 
-        'type' === $field && self::assertType($table, $value);
         self::assertHarmlessText($field, $value);
     }
 

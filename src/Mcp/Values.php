@@ -20,7 +20,7 @@ final class Values
         $input = $dca['inputType'] ?? '';
 
         if (null === $value || '' === $value || [] === $value) {
-            return '';
+            return 'imageSize' === $input ? ['', '', ''] : '';
         }
 
         if (\is_bool($value)) {

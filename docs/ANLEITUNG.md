@@ -13,6 +13,9 @@ Zum Ausprobieren: „Zeig mir die Übersicht der Website.“
 
 Bündeln lassen sich Textänderungen, Veröffentlichen und Ausblenden, Verschieben und Bildtexte. Neues legt Claude vorher unsichtbar an. In langen Texten zeigt die Liste nur die geänderte Stelle; Weggelassenes ist gleich geblieben und mit „…“ markiert.
 
+## Theme-Elemente
+„Ändere in den Boxen auf der Startseite die zweite Überschrift in Sommerkonzert.“ Das gilt für alle Elemente, die ein Theme über RockSolid Custom Elements mitbringt, z. B. Boxen, Icon-Links oder Zitate. Die Vorschau nennt nur die geänderten Angaben, z. B. `rsce.boxes.1.headline`; gezählt wird ab 0. Alles andere im Element bleibt, wie es ist. Module eines Themes erscheinen oft auf jeder Seite, eine Änderung wirkt dann überall.
+
 ## Bilder und Ordner
 „Lege den Ordner Konzert 2027 an, lade die Bilder aus meinem Ordner hoch und mach daraus eine Galerie.“ In Claude Code lädt Claude die Bilder selbst hoch, auf dem Handy bekommst du einen Upload-Link.
 
@@ -61,7 +64,7 @@ contao_claude_mcp:
 
 `require_two_factor: false` ist nur für lokale Testsysteme gedacht.
 
-Ohne weitere Einstellung sind freigegeben: übliche Inhaltsfelder des Contao-Kerns, RockSolid Slider und Columns sowie die Lead-Zuordnung einzelner Formularfelder. Elemente aus RockSolid Custom Elements bleiben gesperrt, weil ihre Daten beim Speichern verloren gehen könnten.
+Ohne weitere Einstellung sind freigegeben: übliche Inhaltsfelder des Contao-Kerns, RockSolid Slider und Columns sowie die Lead-Zuordnung einzelner Formularfelder. Dazu kommen Elemente aus RockSolid Custom Elements (`rsce_…`) als Inhaltselemente und Module. Gesperrt bleiben darin Felder für freien Code; Elemente mit Feldern für Passwörter oder Uploads und eigene Formularfelder (`rsce_…` in Formularen) lassen sich nur im Backend bearbeiten.
 
 **Hinter einem Proxy oder Loadbalancer** muss Contao ihn über die Umgebungsvariable `TRUSTED_PROXIES` kennen. Sonst erkennt es https nicht, und alle Besucher zählen als eine Adresse.
 

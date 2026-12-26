@@ -463,7 +463,8 @@ final class FileService
             $encoded = implode('/', array_map(rawurlencode(...), explode('/', $path)));
             $needles = [
                 'kennung' => [$uuid, StringUtil::binToUuid($uuid)],
-                'pfad' => array_values(array_unique([$path, $encoded, str_replace('/', '\\/', $path), htmlspecialchars($path)])),
+                // Auch in JSON-Schreibweise, wie sie Theme-Elemente verwenden
+                'pfad' => array_values(array_unique([$path, $encoded, str_replace('/', '\\/', $path), trim(json_encode($path), '"'), trim(json_encode($encoded), '"'), htmlspecialchars($path)])),
                 'ordner' => $folder ? [$folder, StringUtil::binToUuid($folder)] : [],
             ];
             $uses[$path] = ['kennung' => [], 'pfad' => [], 'ordner' => []];

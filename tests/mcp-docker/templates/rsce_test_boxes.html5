@@ -1,0 +1,6 @@
+<div class="<?= $this->class ?>"<?= $this->cssID ?>>
+<p><?= $this->intro ?></p>
+<?php foreach ($this->boxes ?: [] as $box): ?>
+<section><h3><?= $box->headline ?></h3><?= $box->text ?><a href="<?= $box->url ?>">mehr</a></section>
+<?php endforeach ?>
+</div>

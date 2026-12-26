@@ -14,4 +14,4 @@ RUN composer create-project --no-interaction --no-scripts contao/managed-edition
 # Mit den üblichen und einigen fremden Erweiterungen
 FROM minimal AS full
 RUN composer require -W --no-interaction --no-scripts -d /var/www/html contao/news-bundle:5.7.* contao/calendar-bundle:5.7.* contao/comments-bundle:5.7.* contao/faq-bundle:5.7.* contao/newsletter-bundle:5.7.* contao/listing-bundle:5.7.* \
-  madeyourday/contao-rocksolid-columns madeyourday/contao-rocksolid-custom-elements madeyourday/contao-rocksolid-slider terminal42/contao-leads terminal42/notification_center
+  madeyourday/contao-rocksolid-columns madeyourday/contao-rocksolid-custom-elements madeyourday/contao-rocksolid-icon-picker madeyourday/contao-rocksolid-slider terminal42/contao-leads terminal42/notification_center

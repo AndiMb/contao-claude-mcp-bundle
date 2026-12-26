@@ -10,6 +10,7 @@ Bearbeite deine Contao-Website im Gespräch mit Claude: in Claude Code, der Desk
 - Seiten, Artikel, Inhaltselemente, Formulare und Formularfelder, Module: anlegen und ändern
 - Nachrichten und Termine, wenn die jeweilige Contao-Erweiterung installiert ist
 - Seitenlayouts ändern, Bildtexte pflegen, Bilder und PDF übernehmen, Fotos per Upload-Link vom Handy schicken
+- Theme-Elemente aus RockSolid Custom Elements (`rsce_…`) anlegen und ändern
 - Ordner anlegen, Bilder und PDF verschieben, nicht mehr verwendete löschen
 - Mehrere Änderungen auf einmal freigeben (Sammelfreigabe)
 - Website prüfen: kaputte interne Links, fehlende Bilder, leere Seiten, fehlende Alternativtexte, abgelaufene Einträge
