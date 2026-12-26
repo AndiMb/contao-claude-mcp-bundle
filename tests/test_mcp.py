@@ -350,6 +350,40 @@ def test_news_and_event(mcp, site):
     assert sql("SELECT COUNT(*) FROM tl_news") == cnt
 
 
+def test_describe_lists_conditional_fields(mcp, site):
+    """Felder, die erst ein Schalter einblendet, stehen mit ihrer Bedingung in der Beschreibung."""
+    arch = mcp("site_overview")["nachrichtenarchive"][0]["id"]
+    before = sql("SELECT COUNT(*) FROM tl_news")
+    f = mcp("describe_fields", type="news", parent_id=arch)["felder"]
+    assert "nur_wenn" not in f["headline"] and "nur_wenn" not in f["addImage"]
+    want = {"singleSRC": "addImage = true", "size": "addImage = true", "overwriteMeta": "addImage = true", "alt": "overwriteMeta = true", "caption": "overwriteMeta = true",
+            "enclosure": "addEnclosure = true", "jumpTo": "source = internal", "articleId": "source = article", "url": "source = external", "target": "source = external"}
+    assert {k: f.get(k, {}).get("nur_wenn") for k in want} == want
+    assert f["singleSRC"]["pflicht"] and f["jumpTo"]["pflicht"]
+    assert sql("SELECT COUNT(*) FROM tl_news") == before
+    # Bei einem vorhandenen Eintrag gelten eingeschaltete Felder ohne Bedingung, und er bleibt unverändert
+    n = mcp("create_item", type="news", parent_id=arch, fields={"headline": "Ziel", "date": "2026-12-26", "time": "12:00", "source": "internal", "jumpTo": site})["angelegt"]
+    f = mcp("describe_fields", type="news", id=n["id"])["felder"]
+    assert "nur_wenn" not in f["jumpTo"] and f["url"]["nur_wenn"] == "source = external"
+    assert mcp("get_item", type="news", id=n["id"])["version"] == n["version"]
+
+
+def test_preview_of_forwarding_entries(mcp, site):
+    """Leitet ein Beitrag weiter, zeigt der Vorschaulink nur das Ziel. Das muss in der Antwort stehen."""
+    arch = mcp("site_overview")["nachrichtenarchive"][0]["id"]
+    cal = mcp("site_overview")["kalender"][0]["id"]
+    news = lambda **kw: mcp("create_item", type="news", parent_id=arch, fields={"headline": "Vorschau", "date": "2026-12-26", "time": "12:00", **kw})["angelegt"]["id"]
+    page = mcp("create_item", type="page", parent_id=site, fields={"title": "Ohne Weiterleitung", "type": "regular"})["angelegt"]["id"]
+    assert "leitet" not in mcp("preview_link", type="page", id=page)["hinweis"]
+    r = mcp("preview_link", type="news", id=news(source="internal", jumpTo=page))
+    assert r["vorschau"] and "leitet" in r["hinweis"] and "Liste" in r["hinweis"]
+    e = mcp("create_item", type="event", parent_id=cal, fields={"title": "Termin", "startDate": "2027-05-29", "source": "internal", "jumpTo": page})["angelegt"]["id"]
+    assert "leitet" in mcp("preview_link", type="event", id=e)["hinweis"]
+    links = sql("SELECT COUNT(*) FROM tl_preview_link")
+    assert "Liste" in mcp.fail("preview_link", type="news", id=news(source="external", url="https://example.org/seite"))
+    assert sql("SELECT COUNT(*) FROM tl_preview_link") == links
+
+
 def test_language_root_module_layout(mcp, site):
     r = mcp("create_item", type="page", parent_id=0, fields={"title": "Website en", "type": "root", "language": "en", "urlPrefix": "p" + secrets.token_hex(3), "maintenanceMode": True})["angelegt"]
     assert r["felder"]["language"] == "en" and r["felder"]["maintenanceMode"] is True and r["veroeffentlicht"] is False

@@ -268,6 +268,8 @@ final class ContentService
                     $out[$field] = $this->fieldInfo($GLOBALS['TL_DCA'][$def['table']]['fields'][$field], $field, $record[$field] ?? null, $def['table'], $dc);
                 }
 
+                $out += $this->conditionalFields($def['table'], $dc, $out);
+
                 if ($theme = ThemeElement::fields($def['table'], $record['type'] ?? null)) {
                     $out['rsce'] = ['label' => 'Angaben dieses Theme-Elements', 'art' => 'gruppe', 'felder' => $this->themeInfo($theme, $def['table'], $dc)];
                 }
@@ -277,6 +279,49 @@ final class ContentService
         } finally {
             $this->rollBack();
         }
+    }
+
+    /** Felder, die erst ein anderer Wert eines Schalters einblendet, z. B. die Bildfelder bei „addImage“. */
+    private function conditionalFields(string $table, McpTable $dc, array $shown): array
+    {
+        // „type“ entscheidet über die Art des Eintrags und wird beim Aufruf angegeben
+        $selectors = array_diff($GLOBALS['TL_DCA'][$table]['palettes']['__selector__'] ?? [], ['type']);
+        $record = $dc->getCurrentRecord();
+        $queue = [[$record, $dc->visibleFields()]];
+        $done = $out = [];
+
+        while ([$base, $visible] = array_shift($queue)) {
+            foreach (array_diff(array_intersect($selectors, $visible), $done) as $selector) {
+                $done[] = $selector;
+                $dca = $GLOBALS['TL_DCA'][$table]['fields'][$selector];
+
+                if (Schema::isBlocked($table, $selector) || ($dca['eval']['multiple'] ?? false)) {
+                    continue;
+                }
+
+                $checkbox = 'checkbox' === $dca['inputType'];
+
+                foreach ($checkbox ? ['1'] : array_keys(($shown + $out)[$selector]['werte'] ?? []) as $value) {
+                    $trial = [$selector => (string) $value] + $base;
+                    $fields = $dc->visibleFieldsFor($trial);
+
+                    foreach (array_diff($fields, $visible) as $field) {
+                        if (isset($shown[$field]) || Schema::isBlocked($table, $field)) {
+                            continue;
+                        }
+
+                        $dc->field = $dc->inputName = $field;
+                        $out[$field] ??= $this->fieldInfo($GLOBALS['TL_DCA'][$table]['fields'][$field], $field, $record[$field] ?? null, $table, $dc);
+                        $condition = $selector.' = '.($checkbox ? 'true' : $value);
+                        $out[$field]['nur_wenn'] = isset($out[$field]['nur_wenn']) ? $out[$field]['nur_wenn'].' oder '.$condition : $condition;
+                    }
+
+                    $queue[] = [$trial, $fields];
+                }
+            }
+        }
+
+        return $out;
     }
 
     private function fieldInfo(array $dca, string $field, mixed $value, string $table, McpTable $dc): array
@@ -607,6 +652,13 @@ final class ContentService
             throw new ToolError('Für diesen Inhalt gibt es keine eigene Adresse. Bitte die Seite angeben, auf der er erscheint.');
         }
 
+        $target = \in_array($type, ['news', 'event'], true) ? $this->row($type, $id)['source'] ?? 'default' : 'default';
+        $forwards = 'Der Eintrag leitet weiter und hat keine eigene Ansicht. Titel, Teaser und Bild zeigt preview_link für die Seite, auf der die Liste steht.';
+
+        if ('external' === $target) {
+            throw new ToolError($forwards);
+        }
+
         $parts = parse_url($url);
         $origin = $parts['scheme'].'://'.$parts['host'].(isset($parts['port']) ? ':'.$parts['port'] : '');
         $this->db->insert('tl_preview_link', [
@@ -615,7 +667,7 @@ final class ContentService
         ]);
         $link = $origin.$this->router->generate('contao_preview_link', ['id' => $this->db->lastInsertId()]);
 
-        return ['vorschau' => $this->signer->sign($link), 'gueltig_bis' => date('Y-m-d H:i', time() + 86400), 'hinweis' => 'Wer den Link hat, sieht auch Unveröffentlichtes auf dieser Seite.'];
+        return ['vorschau' => $this->signer->sign($link), 'gueltig_bis' => date('Y-m-d H:i', time() + 86400), 'hinweis' => 'Wer den Link hat, sieht auch Unveröffentlichtes auf dieser Seite.'.(\in_array($target, ['internal', 'article'], true) ? ' Er zeigt nur das Ziel der Weiterleitung. '.$forwards : '')];
     }
 
     /** Stand, auf den sich ein Freigabecode bezieht. */
