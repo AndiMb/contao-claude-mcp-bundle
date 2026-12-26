@@ -64,4 +64,18 @@ final class McpTable extends DC_Table
 
         return array_values(array_unique($fields));
     }
+
+    /** Wie visibleFields(), aber als hätte der Datensatz diese Werte. Gespeichert wird nichts. */
+    public function visibleFieldsFor(array $record): array
+    {
+        $current = $this->getCurrentRecord();
+
+        try {
+            self::setCurrentRecordCache($this->intId, $this->strTable, $record);
+
+            return $this->visibleFields();
+        } finally {
+            self::setCurrentRecordCache($this->intId, $this->strTable, $current);
+        }
+    }
 }

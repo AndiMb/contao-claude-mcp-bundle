@@ -1,5 +1,9 @@
 # Änderungen
 
+## 0.3.1 (Beta)
+- Die Feldbeschreibung nennt auch Felder, die erst ein Schalter einblendet, z. B. Bild, Alternativtext und Weiterleitungsziel, jeweils mit der Bedingung
+- Der Vorschaulink sagt bei Nachrichten und Terminen mit Weiterleitung, dass er nur das Ziel zeigt. Für Weiterleitungen auf eine feste URL gibt es keinen Link mehr, sondern den Hinweis auf die Seite mit der Liste.
+
 ## 0.3.0 (Beta)
 - Theme-Elemente aus RockSolid Custom Elements (`rsce_…`) lesen, anlegen und ändern, als Inhaltselement und als Modul. Die Suche, die Website-Prüfung und die Verwendungsprüfung von Dateien berücksichtigen sie ebenfalls.
 - Behoben: Eine Bildgröße ließ sich nicht leeren
