@@ -34,16 +34,15 @@ Benutzer, Mitglieder, Zugriffsschutz, Domains, Templates, freies HTML und PHP, S
 Contao 5.7 (ab 5.7.19, Managed Edition), PHP ab 8.3 mit GD, eine öffentlich erreichbare Website mit https.
 
 ## Installation
-Das ZIP-Paket (`contao-claude-mcp-bundle-….zip`) liegt unter [Releases](https://github.com/AndiMb/contao-claude-mcp-bundle/releases). Bitte nicht „Source code“ nehmen, dort fehlt die Versionsnummer.
+**Contao Manager:** nach `andimb/contao-claude-mcp-bundle` suchen, hinzufügen, Änderungen anwenden, Datenbank aktualisieren.
 
-**Contao Manager:** ZIP-Paket unter Pakete hochladen, Änderungen anwenden (nicht „Pakete aktualisieren“), Datenbank aktualisieren.
-
-**Composer:** ZIP in einen Ordner auf dem Server legen und diesen als Paketquelle eintragen:
+**Composer:**
 ```
-composer config repositories.claude-mcp artifact /pfad/zum/ordner
 composer require andimb/contao-claude-mcp-bundle
 vendor/bin/contao-console contao:migrate
 ```
+
+**Ohne Packagist:** Unter [Releases](https://github.com/AndiMb/contao-claude-mcp-bundle/releases) liegt jede Version auch als ZIP-Paket zum Hochladen im Contao Manager. Bitte nicht „Source code“ nehmen, dort fehlt die Versionsnummer.
 
 Danach weiter mit der [Anleitung](docs/ANLEITUNG.md): verbinden, einstellen, Fehler beheben.
 
