@@ -823,7 +823,12 @@ def test_approval_waits_for_concurrent_save(mcp, site):
     ch = [edit(mcp, c, "<p>Claude</p>")]
     code = mcp("apply_changes", changes=ch)["approval_code"]
     other = subprocess.Popen(["docker", "exec", "cmcp-db", "mariadb", "-uroot", "-ptest", "contao", "-e", f"BEGIN; UPDATE tl_content SET text='<p>Mensch</p>' WHERE id={c}; SELECT SLEEP(3); COMMIT"], stdout=subprocess.DEVNULL)
-    time.sleep(1.5)
+    for _ in range(40):  # erst weiter, wenn der andere den Eintrag wirklich gesperrt hat
+        if not sql(f"SELECT id FROM tl_content WHERE id={c} FOR UPDATE SKIP LOCKED"):
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("Der Eintrag wurde nicht gesperrt")
     assert "Freigabecode" in mcp.fail("apply_changes", changes=ch, approval_code=code)
     other.wait()
     assert sql(f"SELECT text FROM tl_content WHERE id={c}") == "<p>Mensch</p>"
@@ -1118,6 +1123,206 @@ def test_file_tools_need_write_access(browser, site):
     m = Mcp(connect(browser, "read")["access_token"])
     for tool, a in (("create_folder", dict(path="files/bilder/x")), ("move_files", dict(paths=["files/bilder/a.jpg"], folder="files/bilder")), ("delete_files", dict(paths=["files/bilder/a.jpg"]))):
         assert "nur lesen" in m.fail(tool, **a)
+
+
+# ------------------------------------------------------------ Theme-Elemente (RockSolid Custom Elements)
+
+BOXES = [
+    {"headline": "Alt & <neu>", "text": "<p>Ä <strong>fett</strong> &amp; mehr</p>", "url": "https://example.org/?a=1&b=2", "newWindow": True, "icon": "stern", "points": [{"label": "eins"}, {"label": "zwei"}]},
+    {"headline": "Zweite"},
+]
+
+
+def theme_element(mcp, site, rsce, kind="rsce_test_boxes", **fields):
+    a = new_page(mcp, site, "Theme" + secrets.token_hex(3))[1]
+    return mcp("create_item", type="content", parent_id=a, parent_type="article", fields={"type": kind, "rsce": rsce, **fields})["angelegt"]
+
+
+def stored(i, table="tl_content"):
+    return json.loads(bytes.fromhex(sql(f"SELECT HEX(rsce_data) FROM {table} WHERE id={i}")))
+
+
+def change(mcp, i, rsce, **fields):
+    v = mcp("get_item", type="content", id=i)["version"]
+    return mcp.approve("update_item", type="content", id=i, version=v, fields={**({"rsce": rsce} if rsce else {}), **fields})[0]["aenderungen"]
+
+
+def test_theme_element_fields_are_described(mcp, site):
+    a = new_page(mcp, site, "Beschreibung")[1]
+    d = mcp("describe_fields", type="content", subtype="rsce_test_boxes", parent_id=a, parent_type="article")["felder"]
+    assert "rsce_test_boxes" in d["type"]["werte"] and "headline" in d and "rsce_data" not in d
+    f = d["rsce"]["felder"]
+    assert f["intro"] == {"label": "Einleitung", "art": "text", "hilfe": "Steht über den Boxen", "max_laenge": 40} and "group" not in f
+    assert f["color"]["werte"]["red"] == "Rot"
+    assert f["boxes"]["art"] == "list" and f["boxes"]["max_eintraege"] == 4
+    b = f["boxes"]["felder"]
+    assert b["text"]["html"] is True and b["icon"]["symbole"] == ["stern", "herz"] and b["points"]["felder"]["label"]["label"] == "Punkt"
+
+
+def test_theme_element_create_and_read(mcp, site):
+    pic = picture(mcp)
+    given = {"intro": "Hallo", "color": "red", "day": "2027-05-01", "page": site, "images": [pic], "boxes": [{**BOXES[0], "image": pic}, BOXES[1]]}
+    c = theme_element(mcp, site, given, headline={"unit": "h2", "value": "Titel"}, cssID=["", "breit"])
+    assert c["veroeffentlicht"] is False and c["felder"]["headline"]["value"] == "Titel" and c["felder"]["cssID"][1] == "breit"
+    r = c["felder"]["rsce"]
+    assert {k: r[k] for k in ("intro", "color", "day", "images")} == {k: given[k] for k in ("intro", "color", "day", "images")} and int(r["page"]) == site
+    assert r["boxes"] == given["boxes"] and "nur_im_backend" not in c
+    raw = stored(c["id"])
+    assert re.fullmatch(r"[0-9a-f-]{36}", raw["boxes"][0]["image"]) and raw["boxes"][0]["icon"].lower() == "e001" and len(raw["boxes"][0]["points"]) == 2
+
+
+def test_theme_element_change_keeps_everything_else(mcp, site):
+    pic = picture(mcp)
+    i = theme_element(mcp, site, {"intro": "Hallo", "size": ["100", "50", "crop"], "images": [pic], "boxes": [{**BOXES[0], "image": pic}, BOXES[1]]})["id"]
+    before = stored(i)
+    assert change(mcp, i, {"boxes.1.headline": "Neu"}) == {"rsce.boxes.1.headline": {"alt": "Zweite", "neu": "Neu"}}
+    before["boxes"][1]["headline"] = "Neu"
+    assert stored(i) == before
+    assert change(mcp, i, {"intro": "Neu"}) == {"rsce.intro": {"alt": "Hallo", "neu": "Neu"}}
+    assert stored(i) == {**before, "intro": "Neu"}
+    assert set(change(mcp, i, None, cssID=["", "x"])) == {"cssID"} and stored(i) == {**before, "intro": "Neu"}
+
+
+def test_theme_element_leaves_old_notation_alone(mcp, site):
+    i = theme_element(mcp, site, {"boxes": BOXES})["id"]
+    old = stored(i)
+    old["boxes"][0].update(url="{{link_url::1}}", text='<p>"Zitat" & mehr</p>')
+    sql(f"UPDATE tl_content SET rsce_data=X'{json.dumps(old).encode().hex()}' WHERE id={i}")
+    assert set(change(mcp, i, {"boxes.1.headline": "Neu"})) == {"rsce.boxes.1.headline"}
+    old["boxes"][1]["headline"] = "Neu"
+    assert stored(i) == old
+
+
+def test_theme_element_keeps_missing_file(mcp, site):
+    pic = picture(mcp)
+    i = theme_element(mcp, site, {"boxes": [{"image": pic, "headline": "A"}]})["id"]
+    before = stored(i)
+    sql(f"DELETE FROM tl_files WHERE path='{pic}'")
+    change(mcp, i, {"boxes.0.headline": "B"})
+    assert stored(i)["boxes"][0]["image"] == before["boxes"][0]["image"]
+
+
+def test_theme_element_list_entries(mcp, site):
+    i = theme_element(mcp, site, {"boxes": BOXES})["id"]
+    assert "rsce.boxes.2.headline" in change(mcp, i, {"boxes.2.headline": "Dritte"})
+    assert [b["headline"] for b in mcp("get_item", type="content", id=i)["felder"]["rsce"]["boxes"]] == ["Alt & <neu>", "Zweite", "Dritte"]
+    change(mcp, i, {"boxes.0.points.1.label": "ZWEI"})
+    assert [q["label"] for q in stored(i)["boxes"][0]["points"]] == ["eins", "ZWEI"]
+    change(mcp, i, {"boxes": [BOXES[1]]})
+    assert len(stored(i)["boxes"]) == 1
+    change(mcp, i, {"boxes": []})
+    assert stored(i)["boxes"] == []
+
+
+@pytest.mark.parametrize("rsce,text", [
+    ({"quatsch": "x"}, "quatsch"), ({"boxes": [{"quatsch": "x"}]}, "quatsch"), ({"boxes.7.headline": "x"}, "boxes.7"), ({"boxes.x.headline": "x"}, "boxes"),
+    ({"boxes": "x"}, "Liste"), ({"boxes": ["x"]}, "Liste"), ({"boxes": [{}] * 5}, "höchstens 4"), ({"intro": ["a"]}, "einzelner Wert"), ({"intro": "x" * 41}, "intro"),
+    ({"color": "green"}, "color"), ({"boxes": [{"icon": "gibtsnicht"}]}, "icon"), ({"boxes": [{"image": "files/theme/icons.svg"}]}, "gesperrt"),
+    ({"boxes": [{"image": "files/fehlt.jpg"}]}, "nicht gefunden"), ({"intro": "{{form_session_data::mail}}"}, "Formulardaten"), ({"boxes": [{"text": "&#123;{form_x}}"}]}, "Formulardaten"),
+    ({"day": "1.5.2027"}, "JJJJ-MM-TT"), ("x", "rsce"),
+])
+def test_theme_element_rejects(mcp, site, rsce, text):
+    a = new_page(mcp, site, "Ablehnen", live=False)[1]
+    n = sql("SELECT COUNT(*) FROM tl_content")
+    assert text in mcp.fail("create_item", type="content", parent_id=a, parent_type="article", fields={"type": "rsce_test_boxes", "rsce": rsce})
+    assert sql("SELECT COUNT(*) FROM tl_content") == n
+
+
+def test_theme_element_script_is_filtered(mcp, site):
+    c = theme_element(mcp, site, {"boxes": [{"text": "<p onclick=\"x()\">a</p><script>alert(1)</script>"}]})
+    t = c["felder"]["rsce"]["boxes"][0]["text"]
+    assert "onclick" not in t and "<script" not in t
+
+
+def test_theme_element_free_code_and_mandatory(mcp, site):
+    c = theme_element(mcp, site, {"title": "T"}, "rsce_test_code")
+    sql(f"UPDATE tl_content SET rsce_data='{{\"title\":\"T\",\"code\":\"<script>1</script>\"}}' WHERE id={c['id']}")
+    change(mcp, c["id"], {"title": "U"})
+    assert stored(c["id"]) == {"title": "U", "code": "<script>1</script>"}
+    v = mcp("get_item", type="content", id=c["id"])["version"]
+    assert "gesperrt" in mcp.fail("update_item", type="content", id=c["id"], version=v, fields={"rsce": {"code": "<b>x</b>"}})
+    a = new_page(mcp, site, "Pflicht", live=False)[1]
+    for f in ({}, {"rsce": {}}, {"rsce": {"title": ""}}):
+        assert "title" in mcp.fail("create_item", type="content", parent_id=a, parent_type="article", fields={"type": "rsce_test_code", **f})
+
+
+def test_theme_elements_in_one_batch_do_not_mix(mcp, site):
+    i = theme_element(mcp, site, {"intro": "eins", "boxes": BOXES})["id"]
+    k = theme_element(mcp, site, {"color": "blue", "boxes": [{"headline": "Nur eine"}]})["id"]
+    a, b = stored(i), stored(k)
+    ch = [dict(action="update_item", type="content", id=x, version=mcp("get_item", type="content", id=x)["version"], fields={"rsce": {"boxes.0.headline": "Neu"}}) for x in (i, k)]
+    mcp.approve("apply_changes", changes=ch)
+    a["boxes"][0]["headline"] = b["boxes"][0]["headline"] = "Neu"
+    assert stored(i) == a and stored(k) == b
+
+
+def test_theme_element_copy_publish_version_undelete(mcp, site):
+    c = theme_element(mcp, site, {"intro": "eins", "boxes": BOXES})
+    i, art = c["id"], int(sql(f"SELECT pid FROM tl_content WHERE id={c['id']}"))
+    old = stored(i)
+    mcp.approve("set_published", type="content", id=i, published=True)
+    assert stored(i) == old
+    page = requests.get(mcp("get_item", type="page", id=int(sql(f"SELECT pid FROM tl_article WHERE id={art}")))["url"]).text
+    assert "<p>eins</p>" in page and "Zweite" in page and "<strong>fett</strong>" in page
+    n = mcp("copy_item", type="content", id=i, parent_id=art, parent_type="article")
+    assert stored(int(sql("SELECT MAX(id) FROM tl_content"))) == old, n
+    change(mcp, i, {"boxes": [], "intro": "zwei"})
+    number = int(sql(f"SELECT MAX(version) FROM tl_version WHERE fromTable='tl_content' AND pid={i}")) - 1
+    diff = mcp.approve("restore_version", type="content", id=i, restore=number)[0]
+    assert stored(i) == old and "rsce.intro" in diff["aenderungen"]
+    mcp.approve("set_published", type="content", id=i, published=False)
+    trash = mcp.approve("delete_item", type="content", id=i)[1]["papierkorb_id"]
+    mcp.approve("undelete", trash_id=trash)
+    assert stored(i) == old
+
+
+def test_theme_module(mcp, site):
+    m = mcp("create_item", type="module", parent_id=1, fields={"name": "Themenmodul", "type": "rsce_test_boxes", "rsce": {"intro": "M", "boxes": BOXES}})["angelegt"]
+    v = mcp("get_item", type="module", id=m["id"])["version"]
+    p = mcp.approve("update_item", type="module", id=m["id"], version=v, fields={"rsce": {"intro": "N"}})[0]
+    assert p["aenderungen"] == {"rsce.intro": {"alt": "M", "neu": "N"}} and len(stored(m["id"], "tl_module")["boxes"]) == 2
+    assert "rsce_test_code" in mcp.fail("create_item", type="module", parent_id=1, fields={"name": "X", "type": "rsce_test_code", "rsce": {"title": "x"}})
+
+
+def test_image_size_can_be_emptied(mcp, site):
+    a = new_page(mcp, site, "Bildgröße", live=False)[1]
+    c = mcp("create_item", type="content", parent_id=a, parent_type="article", fields={"type": "image", "singleSRC": picture(mcp), "size": ["100", "50", "crop"]})["angelegt"]
+    assert mcp.approve("update_item", type="content", id=c["id"], version=c["version"], fields={"size": None})[0]["aenderungen"]["size"]["alt"] == ["100", "50", "crop"]
+
+
+def test_theme_field_only_for_theme_elements(mcp, site):
+    c = new_page(mcp, site, "Kein Theme")[2]
+    v = mcp("get_item", type="content", id=c)["version"]
+    assert "rsce" in mcp.fail("update_item", type="content", id=c, version=v, fields={"rsce": {"intro": "x"}})
+    i = theme_element(mcp, site, {"intro": "x"})["id"]
+    v = mcp("get_item", type="content", id=i)["version"]
+    assert "gesperrt" in mcp.fail("update_item", type="content", id=i, version=v, fields={"rsce_data": "{}"})
+
+
+def test_theme_element_is_found_and_has_title(mcp, site):
+    w = "Fünfgestirn" + secrets.token_hex(3)
+    i = theme_element(mcp, site, {"boxes": [{"headline": w, "text": "<p>a/b</p>"}]})["id"]
+    assert [(h["id"], h["titel"]) for h in mcp("search", query=w)["treffer"]] == [(i, w)]
+
+
+def test_theme_element_counts_as_file_usage(mcp, site):
+    pic, text = picture(mcp), picture(mcp)
+    i = theme_element(mcp, site, {"boxes": [{"image": pic, "text": f'<p><img src="{text}" alt=""></p>'}]})["id"]
+    for x in (pic, text):
+        assert f"Inhaltselement {i}" in mcp.fail("delete_files", paths=[x])
+    f = new_folder(mcp)
+    mcp.approve("move_files", paths=[pic], folder=f)
+    assert mcp("get_item", type="content", id=i)["felder"]["rsce"]["boxes"][0]["image"].startswith(f)
+
+
+def test_theme_element_links_and_images_are_checked(mcp, site):
+    p, a, c = new_page(mcp, site, "Themenprüfung")
+    pic = picture(mcp)
+    i = mcp("create_item", type="content", parent_id=a, parent_type="article", fields={"type": "rsce_test_boxes", "rsce": {"boxes": [{"image": pic, "url": "{{link_url::987654}}", "text": '<p><a href="{{link_url::987653}}">x</a></p>'}]}})["angelegt"]["id"]
+    mcp.approve("set_published", type="content", id=i, published=True)
+    assert sorted(h["link"] for h in found(mcp, p, "links")) == ["{{link_url::987653}}", "{{link_url::987654}}"]
+    assert [h["id"] for h in found(mcp, p, "bilder_ohne_alternativtext", "hinweise")] == [i]
+    assert "elemente" not in mcp("check_site", page_id=p)["nicht_geprueft"]
 
 
 # ------------------------------------------------------------ Bundle-Einstellungen

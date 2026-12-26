@@ -1,6 +1,8 @@
 # Änderungen
 
 ## 0.3.0 (Beta)
+- Theme-Elemente aus RockSolid Custom Elements (`rsce_…`) lesen, anlegen und ändern, als Inhaltselement und als Modul. Die Suche, die Website-Prüfung und die Verwendungsprüfung von Dateien berücksichtigen sie ebenfalls.
+- Behoben: Eine Bildgröße ließ sich nicht leeren
 - Ordner anlegen
 - Bis zu 25 Bilder oder PDF auf einmal verschieben; Galerien und Bildtexte bleiben erhalten
 - Bis zu 25 nicht mehr verwendete Bilder oder PDF auf einmal löschen; sie bleiben 30 Tage auf dem Server liegen

@@ -182,6 +182,20 @@ final class SiteCheck
 
         $known = isset(self::TEXTS[$type]) || \in_array($type, self::HARMLESS, true);
 
+        if ($theme = ThemeElement::fields('tl_content', $type)) {
+            $known = true;
+
+            foreach (ThemeElement::leaves($theme, ThemeElement::data($row)) as [$dca, $value]) {
+                if ('fileTree' === $dca['inputType']) {
+                    ($uuids = array_filter(StringUtil::deserialize($value, true))) && $this->images('content', $row, $uuids, $root);
+                } elseif ('url' === ($dca['eval']['rgxp'] ?? '')) {
+                    $this->address('content', $row, (string) $value, $root);
+                } elseif (\is_string($value)) {
+                    $this->text('content', $row, $value, $root);
+                }
+            }
+        }
+
         if (\array_key_exists($type, self::WITH_IMAGE)) {
             $known = true;
 

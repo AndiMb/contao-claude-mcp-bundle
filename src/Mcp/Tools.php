@@ -57,7 +57,7 @@ final class Tools
         $parent = ['type' => 'integer', 'description' => 'ID des übergeordneten Eintrags (Seite, Artikel, Archiv, Kalender, Formular)'];
         $parentType = ['type' => 'string', 'enum' => ['article', 'news', 'event', 'content', 'page', 'news_archive', 'calendar', 'form', 'theme'], 'description' => 'Nur bei type=content nötig: worin das Element liegt'];
         $after = ['type' => 'integer', 'description' => 'Hinter diesem Eintrag einfügen; 0 = an den Anfang; ohne Angabe ans Ende'];
-        $fields = ['type' => 'object', 'description' => 'Feldname => Wert, siehe describe_fields', 'additionalProperties' => true];
+        $fields = ['type' => 'object', 'description' => 'Feldname => Wert, siehe describe_fields. Theme-Elemente (type rsce_…): eigene Angaben unter „rsce“. Nicht genannte bleiben unverändert. Einzelne Listeneinträge als „liste.0.feld“ (ab 0, die nächste freie Nummer hängt an); eine ganz angegebene Liste ersetzt die alte.', 'additionalProperties' => true];
         $code = ['type' => 'string', 'description' => 'Freigabecode aus der Vorschau. Beim ersten Aufruf weglassen. Erst nach dem Ja des Nutzers mitgeben.'];
         $s = static fn (string $d) => ['type' => 'string', 'description' => $d];
         $i = static fn (string $d) => ['type' => 'integer', 'description' => $d];

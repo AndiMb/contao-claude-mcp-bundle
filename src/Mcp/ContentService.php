@@ -173,8 +173,8 @@ final class ContentService
 
         $fields = [
             'page' => ['title', 'alias', 'pageTitle', 'description'], 'article' => ['title', 'alias', 'teaser'],
-            'content' => ['headline', 'text', 'html', 'alt', 'caption', 'linkTitle', 'url'], 'news' => ['headline', 'alias', 'teaser', 'subheadline'],
-            'event' => ['title', 'alias', 'teaser', 'location', 'address'], 'form' => ['title'], 'form_field' => ['label', 'name', 'text'], 'module' => ['name', 'headline'],
+            'content' => ['headline', 'text', 'html', 'alt', 'caption', 'linkTitle', 'url', 'rsce_data'], 'news' => ['headline', 'alias', 'teaser', 'subheadline'],
+            'event' => ['title', 'alias', 'teaser', 'location', 'address'], 'form' => ['title'], 'form_field' => ['label', 'name', 'text'], 'module' => ['name', 'headline', 'rsce_data'],
         ];
         $out = [];
 
@@ -192,7 +192,7 @@ final class ContentService
                 foreach ($columns as $column) {
                     foreach ($variants as $variant) {
                         $or[] = "`$column` LIKE ?";
-                        $params[] = '%'.addcslashes($variant, '%_\\').'%';
+                        $params[] = '%'.addcslashes('rsce_data' === $column ? trim(json_encode($variant), '"') : $variant, '%_\\').'%';
                     }
                 }
 
@@ -255,7 +255,7 @@ final class ContentService
             }
 
             return $this->inBackend($this->query($type, $id, 'edit'), [], function () use ($def, $type, $id): array {
-                $dc = $this->editor($type, $id);
+                $dc = $this->editor($type, $id)->withActiveRecord();
                 $record = $dc->getCurrentRecord();
                 $out = [];
 
@@ -264,27 +264,12 @@ final class ContentService
                         continue;
                     }
 
-                    $dca = $GLOBALS['TL_DCA'][$def['table']]['fields'][$field];
                     $dc->field = $dc->inputName = $field;
-                    $info = ['label' => \is_array($dca['label'] ?? null) ? (string) ($dca['label'][0] ?? $field) : $field, 'art' => $dca['inputType']];
-                    ($dca['label'][1] ?? '') && $info['hilfe'] = strip_tags((string) $dca['label'][1]);
-                    ($dca['eval']['mandatory'] ?? false) && $info['pflicht'] = true;
-                    ($dca['eval']['multiple'] ?? false) && $info['liste'] = true;
-                    isset($dca['eval']['rgxp']) && $info['format'] = $dca['eval']['rgxp'];
-                    isset($dca['eval']['maxlength']) && $info['max_laenge'] = $dca['eval']['maxlength'];
-                    (isset($dca['eval']['rte']) || ($dca['eval']['allowHtml'] ?? false)) && $info['html'] = true;
+                    $out[$field] = $this->fieldInfo($GLOBALS['TL_DCA'][$def['table']]['fields'][$field], $field, $record[$field] ?? null, $def['table'], $dc);
+                }
 
-                    if (isset($GLOBALS['BE_FFL'][$dca['inputType']]) && !\in_array($dca['inputType'], ['fileTree', 'pageTree', 'picker'], true)) {
-                        try {
-                            $attributes = Widget::getAttributesFromDca($dca, $field, $record[$field] ?? null, $field, $def['table'], $dc);
-                            $options = $this->options($attributes['options'] ?? []);
-                            $options && $info['werte'] = \array_slice($options, 0, 80, true);
-                        } catch (\Throwable) {
-                            // Optionen sind nur eine Hilfe
-                        }
-                    }
-
-                    $out[$field] = $info;
+                if ($theme = ThemeElement::fields($def['table'], $record['type'] ?? null)) {
+                    $out['rsce'] = ['label' => 'Angaben dieses Theme-Elements', 'art' => 'gruppe', 'felder' => $this->themeInfo($theme, $def['table'], $dc)];
                 }
 
                 return $out;
@@ -292,6 +277,48 @@ final class ContentService
         } finally {
             $this->rollBack();
         }
+    }
+
+    private function fieldInfo(array $dca, string $field, mixed $value, string $table, McpTable $dc): array
+    {
+        $info = ['label' => \is_array($dca['label'] ?? null) ? (string) ($dca['label'][0] ?? $field) : $field, 'art' => $dca['inputType']];
+        ($dca['label'][1] ?? '') && $info['hilfe'] = strip_tags((string) $dca['label'][1]);
+        ($dca['eval']['mandatory'] ?? false) && $info['pflicht'] = true;
+        ($dca['eval']['multiple'] ?? false) && $info['liste'] = true;
+        isset($dca['eval']['rgxp']) && $info['format'] = $dca['eval']['rgxp'];
+        isset($dca['eval']['maxlength']) && $info['max_laenge'] = $dca['eval']['maxlength'];
+        (isset($dca['eval']['rte']) || ($dca['eval']['allowHtml'] ?? false)) && $info['html'] = true;
+
+        if (isset($GLOBALS['BE_FFL'][$dca['inputType']]) && !\in_array($dca['inputType'], ['fileTree', 'pageTree', 'picker'], true)) {
+            try {
+                $attributes = Widget::getAttributesFromDca($dca, $field, $value, $field, $table, $dc);
+                $options = $this->options($attributes['options'] ?? []);
+                $options && $info['werte'] = \array_slice($options, 0, 80, true);
+            } catch (\Throwable) {
+                // Optionen sind nur eine Hilfe
+            }
+        }
+
+        return $info;
+    }
+
+    private function themeInfo(array $fields, string $table, McpTable $dc): array
+    {
+        $out = [];
+
+        foreach ($fields as $name => $dca) {
+            $out[$name] = $this->fieldInfo($dca, $name, null, $table, $dc);
+
+            if ('list' === $dca['inputType']) {
+                ($dca['maxItems'] ?? 0) && $out[$name]['max_eintraege'] = $dca['maxItems'];
+                $out[$name]['felder'] = $this->themeInfo($dca['fields'], $table, $dc);
+            }
+
+            ($icons = ThemeElement::icons($dca)) && $out[$name]['symbole'] = array_values($icons);
+            ThemeElement::isCode($dca) && $out[$name]['gesperrt'] = true;
+        }
+
+        return $out;
     }
 
     public function versions(string $type, int $id): array
@@ -483,8 +510,13 @@ final class ContentService
 
         $this->inBackend($this->query($type, $id, 'edit'), [], function () use ($def, $old, $row): void {
             $this->load($def['table']);
+            \array_key_exists('rsce_data', $row) && ThemeElement::assertRestorable($def['table'], $old, $row);
 
             foreach ($old as $field => $value) {
+                if ('rsce_data' === $field) {
+                    continue;
+                }
+
                 if (\array_key_exists($field, $row) && !Schema::isBlocked($def['table'], $field) && (string) $value !== (string) $row[$field]) {
                     Schema::assertValue($def['table'], $field, StringUtil::deserialize($value));
                 }
@@ -513,7 +545,7 @@ final class ContentService
             $this->load($def['table']);
 
             foreach ($now as $field => $value) {
-                if ('tstamp' !== $field && ltrim((string) $def['live'], '!') !== $field && Schema::isBlocked($def['table'], $field) && ((string) $value ?: '') !== ((string) $row[$field] ?: '')) {
+                if (!\in_array($field, ['tstamp', 'rsce_data'], true) && ltrim((string) $def['live'], '!') !== $field && Schema::isBlocked($def['table'], $field) && ((string) $value ?: '') !== ((string) $row[$field] ?: '')) {
                     throw new ToolError(\sprintf('Diese Version würde das gesperrte Feld „%s“ zurücksetzen. Bitte im Backend wiederherstellen.', $field));
                 }
             }
@@ -707,6 +739,12 @@ final class ContentService
     {
         $def = Schema::type($type);
         $table = $def['table'];
+        $theme = \array_key_exists('rsce', $fields) ? $fields['rsce'] ?? [] : null;
+        unset($fields['rsce']);
+
+        if (null !== $theme && !\is_array($theme)) {
+            throw new ToolError('rsce: Hier werden Angaben als Feldname => Wert erwartet.');
+        }
 
         [$pending, $selectorFields, $hasAlias] = $this->inBackend($this->query($type, $id, 'edit'), [], function () use ($table, $fields): array {
             $this->load($table);
@@ -754,23 +792,49 @@ final class ContentService
             $first = false;
         }
 
+        if (null !== $theme || ($complete && ThemeElement::is($this->row($type, $id)['type'] ?? ''))) {
+            $this->saveTheme($type, $id, $theme ?? []);
+        }
+
         if ($complete) {
             $this->assertComplete($type, $id);
         }
     }
 
-    private function pass(string $type, int $id, array $post): array
+    private function saveTheme(string $type, int $id, array $new): void
+    {
+        $table = Schema::type($type)['table'];
+        $row = $this->row($type, $id);
+
+        $kept = [];
+        $post = $this->inBackend($this->query($type, $id, 'edit'), [], function () use ($type, $id, $table, $row, $new, &$kept): array {
+            $this->editor($type, $id);
+            $fields = ThemeElement::fields($table, $row['type'] ?? null) ?? throw new ToolError('Das Feld „rsce“ gibt es nur bei Theme-Elementen (type rsce_…).');
+            $markers = [];
+            $post = ThemeElement::post($fields, ThemeElement::data($row), $new, $markers, $kept);
+
+            return $post + ['rsce_data' => '', 'FORM_FIELDS' => [implode(',', $markers)]];
+        });
+        $missing = array_diff(array_keys($post), $this->pass($type, $id, $post, $kept), ['FORM_FIELDS']);
+
+        if ($missing) {
+            throw new ToolError('Diese Angaben ließen sich nicht speichern: '.implode(', ', array_map(ThemeElement::path(...), $missing)).'. Es wurde nichts geändert.');
+        }
+    }
+
+    private function pass(string $type, int $id, array $post, array $keptTheme = []): array
     {
         $table = Schema::type($type)['table'];
         // Contao hält Modelle im Speicher; ohne Leeren sähen Prüfungen den Stand vor dem letzten Durchgang
         Registry::getInstance()->reset();
 
-        return $this->inBackend($this->query($type, $id, 'edit'), $post + ['FORM_SUBMIT' => $table], function () use ($type, $id): array {
+        return $this->inBackend($this->query($type, $id, 'edit'), $post + ['FORM_SUBMIT' => $table], function () use ($type, $id, $table, $keptTheme): array {
             $dc = $this->editor($type, $id);
+            $keptTheme && $GLOBALS['TL_DCA'][$table]['fields']['rsce_data']['save_callback'][] = static fn ($json) => ThemeElement::restore((string) $json, $keptTheme);
             $this->swallow(static fn () => $dc->edit());
 
             if ($dc->fieldErrors) {
-                throw new ToolError('Contao hat die Eingabe abgelehnt: '.implode(' | ', array_map(static fn ($f, $e) => "$f: $e", array_keys($dc->fieldErrors), $dc->fieldErrors)));
+                throw new ToolError('Contao hat die Eingabe abgelehnt: '.implode(' | ', array_map(static fn ($f, $e) => ThemeElement::path($f).": $e", array_keys($dc->fieldErrors), $dc->fieldErrors)));
             }
 
             $flash = $this->session->getFlashBag()->all();
@@ -793,6 +857,11 @@ final class ContentService
             $missing = [];
 
             foreach ($dc->visibleFields() as $field) {
+                // Pflichtangaben von Theme-Elementen prüft Contao beim Speichern, denn dort sind immer alle dabei
+                if (str_starts_with($field, 'rsce_')) {
+                    continue;
+                }
+
                 $dca = $GLOBALS['TL_DCA'][$table]['fields'][$field] ?? [];
 
                 if (($dca['eval']['mandatory'] ?? false) && \in_array($record[$field] ?? null, [null, '', 'a:0:{}'], true)) {
@@ -834,6 +903,8 @@ final class ContentService
         if ('content' === $type) {
             $GLOBALS['TL_DCA'][$table]['config']['ptable'] = $ptable ?? $this->db->fetchOne('SELECT ptable FROM tl_content WHERE id=?', [$id]);
         }
+
+        ThemeElement::reset();
 
         return new McpTable($table);
     }
@@ -913,6 +984,10 @@ final class ContentService
                 }
             }
 
+            if ($theme = ThemeElement::fields($table, $record['type'] ?? null)) {
+                ($values = ThemeElement::read($theme, ThemeElement::data($record))) && $out['rsce'] = $values;
+            }
+
             return $out;
         });
     }
@@ -925,8 +1000,9 @@ final class ContentService
         return $this->inBackend($this->query($type, $id, 'edit'), [], function () use ($type, $id, $table): array {
             $dc = $this->editor($type, $id);
             $record = $dc->getCurrentRecord();
+            $theme = ThemeElement::fields($table, $record['type'] ?? null);
 
-            return array_values(array_filter($dc->visibleFields(), static fn ($f) => Schema::isBlocked($table, $f) && isset($GLOBALS['TL_DCA'][$table]['fields'][$f]['inputType']) && !\in_array($record[$f] ?? null, [null, '', '0', 0, false, 'a:0:{}'], true)));
+            return array_values(array_filter($dc->visibleFields(), static fn ($f) => !($theme && 'rsce_data' === $f) && Schema::isBlocked($table, $f) && isset($GLOBALS['TL_DCA'][$table]['fields'][$f]['inputType']) && !\in_array($record[$f] ?? null, [null, '', '0', 0, false, 'a:0:{}'], true)));
         });
     }
 
@@ -968,6 +1044,8 @@ final class ContentService
     private function diff(array $before, array $after): array
     {
         $out = [];
+        // Bei Theme-Elementen nur die geänderten Angaben zeigen, nicht das ganze Element
+        [$before, $after] = [$this->flattenTheme($before), $this->flattenTheme($after)];
 
         foreach (array_unique([...array_keys($before), ...array_keys($after)]) as $field) {
             if (($before[$field] ?? null) !== ($after[$field] ?? null)) {
@@ -976,6 +1054,23 @@ final class ContentService
         }
 
         return $out;
+    }
+
+    private function flattenTheme(array $fields): array
+    {
+        $flat = static function (array $values, string $path) use (&$flat): array {
+            $out = [];
+
+            foreach ($values as $key => $value) {
+                $out += \is_array($value) && $value ? $flat($value, "$path.$key") : ["$path.$key" => $value];
+            }
+
+            return $out;
+        };
+        $theme = $fields['rsce'] ?? [];
+        unset($fields['rsce']);
+
+        return $fields + $flat($theme, 'rsce');
     }
 
     private function summary(string $type, array $row): array
@@ -998,6 +1093,10 @@ final class ContentService
 
         if ('' === $value) {
             $value = mb_substr(trim(preg_replace('/\s+/u', ' ', strip_tags((string) ($row['text'] ?? $row['html'] ?? $row['name'] ?? '')))), 0, 80);
+        }
+
+        if ('' === $value && ThemeElement::is($row['type'] ?? '')) {
+            $value = mb_substr(ThemeElement::title(ThemeElement::data($row)), 0, 80);
         }
 
         return StringUtil::revertInputEncoding(strip_tags((string) $value));

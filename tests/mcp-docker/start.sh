@@ -16,6 +16,8 @@ W="docker exec -w /var/www/html cmcp-web"
 $W mkdir -p config files/bilder files/theme
 if [ "$V" = full ]; then
   docker cp "$P/tests/mcp-docker/config.yaml" cmcp-web:/var/www/html/config/config.yaml >/dev/null
+  docker cp "$P/tests/mcp-docker/templates/." cmcp-web:/var/www/html/templates/ >/dev/null
+  docker cp "$P/tests/mcp-docker/icons.svg" cmcp-web:/var/www/html/files/theme/icons.svg >/dev/null
 else
   $W sh -c 'printf "contao_claude_mcp:\n    require_two_factor: false\n" > config/config.yaml'
 fi
