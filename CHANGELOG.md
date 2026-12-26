@@ -1,5 +1,11 @@
 # Änderungen
 
+## 0.3.0 (Beta)
+- Ordner anlegen
+- Bis zu 25 Bilder oder PDF auf einmal verschieben; Galerien und Bildtexte bleiben erhalten
+- Bis zu 25 nicht mehr verwendete Bilder oder PDF auf einmal löschen; sie bleiben 30 Tage auf dem Server liegen
+- Upload-Link: Claude Code kann Bilder vom eigenen Computer darüber selbst hochladen
+
 ## 0.2.0 (Beta)
 - Sammelfreigabe: bis zu 25 Änderungen in einer Vorschau, mit einem Ja ganz oder gar nicht ausgeführt
 - Website-Prüfung: kaputte interne Links, fehlende Bilder, sichtbare Seiten ohne sichtbaren Artikel, fehlende Alternativtexte, abgelaufene Einträge

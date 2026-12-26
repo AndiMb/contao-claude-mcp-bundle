@@ -13,6 +13,13 @@ Zum Ausprobieren: „Zeig mir die Übersicht der Website.“
 
 Bündeln lassen sich Textänderungen, Veröffentlichen und Ausblenden, Verschieben und Bildtexte. Neues legt Claude vorher unsichtbar an. In langen Texten zeigt die Liste nur die geänderte Stelle; Weggelassenes ist gleich geblieben und mit „…“ markiert.
 
+## Bilder und Ordner
+„Lege den Ordner Konzert 2027 an, lade die Bilder aus meinem Ordner hoch und mach daraus eine Galerie.“ In Claude Code lädt Claude die Bilder selbst hoch, auf dem Handy bekommst du einen Upload-Link.
+
+- **Verschieben:** Galerien, Bilder und Bildtexte bleiben erhalten. Steht der Pfad fest in einem Text, einem Template oder einer CSS-Datei, lehnt Claude das Verschieben ab und nennt die Stelle.
+- **Löschen:** nur Bilder und PDF, die nirgends mehr verwendet werden, auch nicht in unsichtbaren Inhalten. Setzt ein Template einen Dateinamen erst aus Teilen zusammen, erkennt die Prüfung das nicht.
+- **Zurückholen:** Gelöschte Dateien liegen 30 Tage unter `var/claude-mcp-trash/`. Von dort holt sie der Betreiber per SSH oder FTP zurück; Bildtexte müssen neu eingetragen werden. Endgültig entfernt werden sie beim nächsten Löschen nach Ablauf der Frist. Wer eine Datei sofort ganz entfernen muss, löscht sie dort selbst. Verkleinerte Fassungen unter `assets/images/` bleiben wie beim Löschen im Backend liegen, bis der Bildcache geleert wird.
+
 ## Website prüfen
 „Prüfe die Website“ oder „Prüfe die Seite Aktuelles mit allen Unterseiten“. Claude nennt dann:
 - **Fehler:** Links auf Seiten, Artikel, Nachrichten, Termine oder Dateien, die es nicht gibt oder die nicht veröffentlicht sind; fehlende Bilder; sichtbare Seiten ohne sichtbaren Artikel
