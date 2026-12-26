@@ -10,19 +10,21 @@ Bearbeite deine Contao-Website im Gespräch mit Claude: in Claude Code, der Desk
 - Seiten, Artikel, Inhaltselemente, Formulare und Formularfelder, Module: anlegen und ändern
 - Nachrichten und Termine, wenn die jeweilige Contao-Erweiterung installiert ist
 - Seitenlayouts ändern, Bildtexte pflegen, Bilder und PDF übernehmen, Fotos per Upload-Link vom Handy schicken
+- Ordner anlegen, Bilder und PDF verschieben, nicht mehr verwendete löschen
 - Mehrere Änderungen auf einmal freigeben (Sammelfreigabe)
 - Website prüfen: kaputte interne Links, fehlende Bilder, leere Seiten, fehlende Alternativtexte, abgelaufene Einträge
 - Suchen, Vorschaulinks, Datenbanksicherung, frühere Fassungen, Papierkorb
 
 ## Was bewusst nicht geht
-Benutzer, Mitglieder, Zugriffsschutz, Domains, Templates, freies HTML und PHP, Systemeinstellungen, Mail-Empfänger und Datenablage von Formularen, Dateien löschen oder überschreiben.
+Benutzer, Mitglieder, Zugriffsschutz, Domains, Templates, freies HTML und PHP, Systemeinstellungen, Mail-Empfänger und Datenablage von Formularen, Dateien überschreiben, andere Dateien als Bilder und PDF, Ordner verschieben oder löschen.
 
 ## Schutz
 - Verbinden können sich nur Contao-Administratoren mit Zwei-Faktor-Anmeldung und nur die Claude-Apps und Claude Code.
 - Neues ist immer unsichtbar.
 - Ändern, Veröffentlichen, Verschieben, Löschen und das Laden fremder Dateien laufen in zwei Schritten: erst eine Vorschau (alt/neu), dann die Ausführung mit einem Code, der nur für genau diese Änderung gilt.
 - Eine Sammelfreigabe gilt für genau die gezeigte Liste und wird ganz oder gar nicht ausgeführt. Löschen, Wiederherstellen und das Laden fremder Dateien bleiben einzeln.
-- Jede Änderung ist eine Contao-Version, erkennbar an „(Claude)“ hinter dem Benutzernamen.
+- Löschen lassen sich nur Dateien, die nirgends mehr verwendet werden.
+- Jede Änderung an Inhalten ist eine Contao-Version, erkennbar an „(Claude)“ hinter dem Benutzernamen.
 - Not-Aus im Backend unter System > Claude-Zugang.
 
 **Grenze:** Der Server kann nicht prüfen, ob wirklich ein Mensch zugestimmt hat. Lass deshalb in Claude für ändernde Werkzeuge „Immer fragen“ eingestellt.

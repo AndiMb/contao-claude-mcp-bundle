@@ -4,36 +4,51 @@ declare(strict_types=1);
 
 namespace AndiMb\ContaoClaudeMcpBundle\Mcp;
 
+use Contao\CoreBundle\Cache\CacheTagManager;
 use Contao\CoreBundle\Framework\ContaoFramework;
 use Contao\Config;
 use Contao\Dbafs;
 use Contao\FilesModel;
+use Contao\Folder;
 use Contao\Input;
 use Contao\StringUtil;
 use Contao\Versions;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\ParameterType;
 use Symfony\Component\DependencyInjection\Attribute\Autowire;
+use Symfony\Component\Filesystem\Filesystem;
 use Symfony\Component\Filesystem\Path;
+use Symfony\Component\Finder\Finder;
 use Symfony\Component\HttpClient\HttpClient;
 use Symfony\Component\HttpClient\NoPrivateNetworkHttpClient;
 
-/** Dateiverwaltung: nur Bilder und PDF, nur unterhalb von files/, nichts wird überschrieben oder gelöscht. */
+/** Dateiverwaltung: nur Bilder und PDF, nur unterhalb von files/. Nichts wird überschrieben, Gelöschtes bleibt 30 Tage unter var/ liegen. */
 final class FileService
 {
     public const MAX_BYTES = 20 * 1024 * 1024;
     private const MAX_PIXELS = 60_000_000;
     private const MAX_EDGE = 2560;
+    private const MAX_FILES = 25;
+    private const TRASH = 'var/claude-mcp-trash';
+    private const TRASH_DAYS = 30;
+
+    /** Hier darf ein Dateipfad stehen bleiben: Verlauf, Papierkorb, Protokoll, Suchindex. */
+    private const NO_REFERENCES = ['tl_files', 'tl_version', 'tl_undo', 'tl_log', 'tl_search', 'tl_search_index', 'tl_search_term', 'tl_crawl_queue', 'tl_claude_mcp'];
+
     private const TYPES = [
         'jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'png' => 'image/png', 'gif' => 'image/gif',
         'webp' => 'image/webp', 'avif' => 'image/avif', 'pdf' => 'application/pdf',
     ];
+
+    /** @var array<string, true> Cache-Schlagworte der Einträge, die eine verschobene Datei zeigen */
+    private array $touched = [];
 
     public function __construct(
         private readonly ContaoFramework $framework,
         private readonly Connection $db,
         #[Autowire('%kernel.project_dir%')]
         private readonly string $projectDir,
+        private readonly CacheTagManager $cacheTags,
     ) {
     }
 
@@ -218,6 +233,112 @@ final class FileService
         return $folder;
     }
 
+    /** Legt einen leeren Ordner in einem vorhandenen an. Er ist nur öffentlich, wenn es der übergeordnete ist. */
+    public function createFolder(string $path): array
+    {
+        $path = $this->path($path);
+        $parent = \dirname($path);
+
+        if ('files' !== $parent) {
+            $this->folder($parent);
+        }
+
+        if (!preg_match('/^[\p{L}\p{N}][\p{L}\p{N} _.-]{0,79}(?<![ .])$/Du', basename($path))) {
+            throw new ToolError('Ordnernamen bitte nur aus Buchstaben, Ziffern, Leerzeichen, Punkt, Binde- und Unterstrich, höchstens 80 Zeichen.');
+        }
+
+        if (!@mkdir($this->projectDir.'/'.$path)) {
+            throw new ToolError(file_exists($this->projectDir.'/'.$path) ? 'Den Ordner gibt es schon.' : 'Der Ordner konnte nicht angelegt werden.');
+        }
+
+        Dbafs::addResource($path);
+
+        return ['path' => $path, 'oeffentlich' => (new Folder($path))->isUnprotected()];
+    }
+
+    /**
+     * Prüft das Verschieben und beschreibt es, ohne etwas zu ändern. Contao verweist über Kennungen auf Dateien,
+     * die beim Verschieben gleich bleiben. Nur ein ausgeschriebener Pfad würde danach ins Leere zeigen.
+     */
+    public function checkMove(array $paths, string $folder): array
+    {
+        $folder = $this->target($folder);
+        $public = (new Folder($folder))->isUnprotected();
+        $uses = $this->uses($this->files($paths));
+        $out = [];
+        $taken = [];
+
+        foreach ($uses as $path => $use) {
+            $to = $folder.'/'.basename($path);
+
+            if ($use['pfad']) {
+                throw new ToolError('Der Pfad von '.$path.' steht fest in: '.implode(', ', $use['pfad']).'. Dort wäre die Datei nach dem Verschieben nicht mehr zu finden.');
+            }
+
+            if (isset($taken[$to]) || file_exists($this->projectDir.'/'.$to)) {
+                throw new ToolError('Im Zielordner gibt es schon '.basename($path).'.');
+            }
+
+            $taken[$to] = true;
+            $notes = $use['ordner'] ? ['Verschwindet aus: '.implode(', ', $use['ordner']).' (zeigt den ganzen Ordner).'] : [];
+
+            if ($public !== (new Folder(\dirname($path)))->isUnprotected()) {
+                $notes[] = $public ? 'Wird über ihre Adresse öffentlich abrufbar.' : 'Ist danach nicht mehr öffentlich abrufbar.';
+            }
+
+            $out[] = ['von' => $path, 'nach' => $to] + ($use['kennung'] ? ['verwendet_in' => $use['kennung']] : []) + ($notes ? ['achtung' => implode(' ', $notes)] : []);
+        }
+
+        return ['dateien' => $out];
+    }
+
+    public function move(array $paths, string $folder): array
+    {
+        $result = $this->checkMove($paths, $folder);
+        $this->relocate(array_column($result['dateien'], 'nach', 'von'), static fn ($from, $to) => Dbafs::moveResource($from, $to));
+
+        return $result;
+    }
+
+    /** Prüft das Löschen und beschreibt es, ohne etwas zu ändern. Was noch irgendwo gebraucht wird, bleibt. */
+    public function checkDelete(array $paths): array
+    {
+        $out = [];
+
+        foreach ($this->uses($this->files($paths)) as $path => $use) {
+            if ($places = array_unique(array_merge(...array_values($use)))) {
+                throw new ToolError($path.' wird noch verwendet: '.implode(', ', $places).'. Bitte zuerst dort entfernen.');
+            }
+
+            $out[] = ['path' => $path, 'kb' => (int) round(filesize($this->projectDir.'/'.$path) / 1024)];
+        }
+
+        return ['dateien' => $out, 'achtung' => 'undelete holt Dateien nicht zurück. Der Betreiber findet sie noch '.self::TRASH_DAYS.' Tage auf dem Server.'];
+    }
+
+    public function delete(array $paths): array
+    {
+        $result = $this->checkDelete($paths);
+        $trash = self::TRASH.'/'.date('Ymd-His').'-'.bin2hex(random_bytes(3));
+        $moves = [];
+
+        foreach ($result['dateien'] as $file) {
+            $moves[$file['path']] = $trash.'/'.$file['path'];
+        }
+
+        $this->relocate($moves, static fn ($from) => Dbafs::deleteResource($from));
+        $this->purgeTrash();
+
+        return ['dateien' => $result['dateien'], 'aufbewahrt_in' => $trash, 'tage' => self::TRASH_DAYS];
+    }
+
+    /** Nach dem Speichern: Seiten, die eine verschobene Datei zeigen, kennen sonst noch die alte Adresse. */
+    public function clearCache(): void
+    {
+        $this->touched && $this->cacheTags->invalidateTags(array_keys($this->touched));
+        $this->touched = [];
+    }
+
     /** Zielordner für Neues. Ein Ordner, den eine Galerie komplett anzeigt, würde Uploads sofort veröffentlichen. */
     public function target(string $folder): string
     {
@@ -250,6 +371,173 @@ final class FileService
         }
 
         return $path;
+    }
+
+    /** @return list<string> Vorhandene Bilder und PDF, jede nur einmal */
+    private function files(array $paths): array
+    {
+        if (!$paths || \count($paths) > self::MAX_FILES) {
+            throw new ToolError('Bitte 1 bis '.self::MAX_FILES.' Dateien angeben.');
+        }
+
+        $paths = array_map($this->path(...), $paths);
+
+        if (\count(array_unique($paths)) !== \count($paths)) {
+            throw new ToolError('Eine Datei kommt mehrfach vor.');
+        }
+
+        foreach ($paths as $path) {
+            if (!isset(self::TYPES[strtolower(pathinfo($path, PATHINFO_EXTENSION))]) || !is_file($this->projectDir.'/'.$path) || is_link($this->projectDir.'/'.$path)) {
+                throw new ToolError($path.' ist kein vorhandenes Bild oder PDF. Ordner und andere Dateien bitte im Backend verwalten.');
+            }
+
+            $this->model($path);
+        }
+
+        return $paths;
+    }
+
+    /**
+     * Verschiebt Dateien samt Datenbankeintrag. Die Datenbank rollt der Aufrufer zurück, die Dateien kommen hier wieder an ihren Platz.
+     *
+     * @param array<string, string> $moves
+     */
+    private function relocate(array $moves, \Closure $register): void
+    {
+        $fs = new Filesystem();
+        $done = [];
+
+        try {
+            foreach ($moves as $from => $to) {
+                $fs->mkdir(\dirname($this->projectDir.'/'.$to));
+
+                // rename() würde eine inzwischen angelegte Datei überschreiben, Filesystem bricht dann ab
+                $fs->rename($this->projectDir.'/'.$from, $this->projectDir.'/'.$to);
+                $done[$from] = $to;
+                $register($from, $to);
+            }
+        } catch (\Throwable $e) {
+            foreach ($done as $from => $to) {
+                @rename($this->projectDir.'/'.$to, $this->projectDir.'/'.$from);
+            }
+
+            throw $e instanceof ToolError ? $e : new ToolError('Die Dateien konnten nicht verschoben werden. Es wurde nichts geändert.', 0, $e);
+        }
+    }
+
+    private function purgeTrash(): void
+    {
+        foreach (glob($this->projectDir.'/'.self::TRASH.'/*', GLOB_ONLYDIR) ?: [] as $dir) {
+            // Der Ordnername trägt das Löschdatum
+            if (preg_match('/^(\d{8})-\d{6}-[0-9a-f]{6}$/D', basename($dir), $m) && $m[1] < date('Ymd', strtotime('-'.self::TRASH_DAYS.' days'))) {
+                try {
+                    (new Filesystem())->remove($dir);
+                } catch (\Throwable) {
+                    // Aufräumen darf das Löschen nicht scheitern lassen, beim nächsten Mal wird es wieder versucht
+                }
+            }
+        }
+    }
+
+    /**
+     * Wo Dateien gebraucht werden: über ihre Kennung, über den ausgeschriebenen Pfad (auch in Templates und CSS)
+     * oder weil etwas ihren ganzen Ordner zeigt. Durchsucht alle Tabellen, auch die anderer Erweiterungen.
+     *
+     * @return array<string, array{kennung: list<string>, pfad: list<string>, ordner: list<string>}>
+     */
+    private function uses(array $paths): array
+    {
+        $uses = [];
+        $columns = [];
+
+        foreach ($this->db->fetchAllAssociative("SELECT TABLE_NAME AS t, COLUMN_NAME AS c FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME LIKE 'tl\\_%' AND DATA_TYPE IN ('char','varchar','tinytext','text','mediumtext','longtext','json','binary','varbinary','tinyblob','blob','mediumblob','longblob')") as $row) {
+            \in_array($row['t'], self::NO_REFERENCES, true) || $columns[$row['t']][] = $row['c'];
+        }
+
+        $ids = $this->db->fetchFirstColumn("SELECT TABLE_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND COLUMN_NAME='id'");
+        $sources = $this->sources();
+
+        foreach ($paths as $path) {
+            $uuid = $this->model($path)->uuid;
+            $folder = FilesModel::findByPath(\dirname($path))?->uuid;
+            $encoded = implode('/', array_map(rawurlencode(...), explode('/', $path)));
+            $needles = [
+                'kennung' => [$uuid, StringUtil::binToUuid($uuid)],
+                'pfad' => array_values(array_unique([$path, $encoded, str_replace('/', '\\/', $path), htmlspecialchars($path)])),
+                'ordner' => $folder ? [$folder, StringUtil::binToUuid($folder)] : [],
+            ];
+            $uses[$path] = ['kennung' => [], 'pfad' => [], 'ordner' => []];
+
+            foreach ($columns as $table => $names) {
+                $q = $this->db->quoteIdentifier(...);
+                $select = [\in_array($table, $ids, true) ? 'id' : '0 AS id'];
+                $params = [];
+
+                foreach ($needles as $kind => $values) {
+                    $tests = [];
+
+                    foreach ($names as $name) {
+                        // Freigaben und Zielordner nennen einen Ordner, zeigen aber nichts daraus
+                        if ('ordner' === $kind && preg_match('/^(filemounts|homeDir)$|folder/i', $name)) {
+                            continue;
+                        }
+
+                        foreach ($values as $value) {
+                            $tests[] = 'COALESCE(LOCATE(?, CAST('.$q($name).' AS BINARY)), 0)';
+                            $params[] = $value;
+                        }
+                    }
+
+                    $select[] = '('.($tests ? implode('+', $tests) : '0').')>0 AS '.$kind;
+                }
+
+                $rows = $this->db->fetchAllAssociative(
+                    'SELECT '.implode(', ', $select).' FROM '.$q($table).' HAVING kennung OR pfad OR ordner LIMIT 20',
+                    $params,
+                    array_fill(0, \count($params), ParameterType::BINARY),
+                );
+
+                foreach ($rows as $row) {
+                    $type = Schema::byTable($table);
+                    $place = ($type ? Schema::type($type)['label'] : $table).($row['id'] ? ' '.$row['id'] : '');
+
+                    foreach (['kennung', 'pfad', 'ordner'] as $kind) {
+                        if ($row[$kind]) {
+                            $uses[$path][$kind][] = $place;
+                            $this->touched['contao.db.'.$table.'.'.$row['id']] = true;
+                        }
+                    }
+                }
+            }
+
+            $name = '~(?<![\w.-])('.preg_quote(basename($path), '~').'|'.preg_quote(rawurlencode(basename($path)), '~').')~';
+
+            foreach ($sources as $file => $text) {
+                if (preg_match($name, $text)) {
+                    $uses[$path]['pfad'][] = $file;
+                }
+            }
+        }
+
+        return $uses;
+    }
+
+    /** Templates, eigener Code, CSS und JavaScript, in denen ein Dateiname fest stehen könnte. */
+    private function sources(): array
+    {
+        $dirs = array_filter(['templates', 'contao', 'src', 'files'], fn ($dir) => is_dir($this->projectDir.'/'.$dir));
+        $out = [];
+
+        if ($dirs) {
+            $finder = (new Finder())->files()->in(array_map(fn ($dir) => $this->projectDir.'/'.$dir, $dirs))->ignoreUnreadableDirs()->size('< 2M')
+                ->name(['*.html5', '*.twig', '*.php', '*.yaml', '*.css', '*.scss', '*.less', '*.js', '*.json', '*.html', '*.svg']);
+
+            foreach ($finder as $file) {
+                $out[Path::makeRelative($file->getPathname(), $this->projectDir)] = (string) @file_get_contents($file->getPathname());
+            }
+        }
+
+        return $out;
     }
 
     private function model(string $path): FilesModel

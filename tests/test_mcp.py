@@ -923,6 +923,203 @@ def test_check_whole_site_changes_nothing(mcp, site):
     mcp.fail("check_site", page_id=999999)
 
 
+# ------------------------------------------------------------ Dateien verwalten
+
+def shell(cmd):
+    r = subprocess.run(["docker", "exec", "-u", "www-data", "-w", "/var/www/html", "cmcp-web", "sh", "-c", cmd], capture_output=True, text=True, encoding="utf8")
+    assert r.returncode == 0, r.stderr + r.stdout
+    return r.stdout.strip()
+
+
+def new_folder(mcp):
+    return mcp("create_folder", path="files/o" + secrets.token_hex(4))["angelegt"]["path"]
+
+
+def uuid_of(path):
+    return sql(f"SELECT HEX(uuid) FROM tl_files WHERE path='{path}'")
+
+
+def exists(path):
+    return shell(f"[ -e '{path}' ] && echo ja || echo nein") == "ja"
+
+
+def test_create_folder(mcp, site):
+    f = new_folder(mcp)
+    assert shell(f"[ -d {f} ] && echo ja") == "ja" and sql(f"SELECT type FROM tl_files WHERE path='{f}'") == "folder"
+    assert requests.post(mcp("create_upload_link", folder=f)["link"], files={"file": ("a.jpg", jpeg())}).json()["path"] == f + "/a.jpg"
+    assert "gibt es schon" in mcp.fail("create_folder", path=f)
+
+
+@pytest.mark.parametrize("path", ["files", "files/theme/neu", "files/../var/neu", "files/.versteckt", "files/bilder/.x", "templates/neu", "files/bilder/a<b", "files/bilder/a?b", "files/bilder/a ", "files/bilder/gibtesnicht/neu", "files/bilder/" + "a" * 81])
+def test_create_folder_rejects(mcp, site, path):
+    before = sql("SELECT COUNT(*) FROM tl_files")
+    assert "Werkzeug" not in mcp.fail("create_folder", path=path)
+    assert sql("SELECT COUNT(*) FROM tl_files") == before
+
+
+def test_upload_link_explains_direct_upload(mcp, site):
+    r = mcp("create_upload_link", folder="files/bilder")
+    assert "curl" in r["fuer_programme"] and r["link"] in r["fuer_programme"] and "file=@" in r["fuer_programme"]
+
+
+def test_move_files_keeps_gallery(mcp, site):
+    a, b, f = picture(mcp), picture(mcp), new_folder(mcp)
+    p, art, c = new_page(mcp, site, "Umzug")
+    g = mcp("create_item", type="content", parent_id=art, parent_type="article", fields={"type": "gallery", "multiSRC": [a, b]})["angelegt"]["id"]
+    mcp.approve("update_file_texts", path=a, language="de", texts={"title": "Bleibt"})
+    ids = uuid_of(a), uuid_of(b)
+    args = dict(paths=[a, "/" + b], folder=f)
+    prev = mcp("move_files", **args)
+    new = [f + "/" + x.split("/")[-1] for x in (a, b)]
+    assert [(d["von"], d["nach"]) for d in prev["vorschau"]["dateien"]] == list(zip((a, b), new))
+    assert exists(a) and uuid_of(a) == ids[0] and not exists(new[0])
+    mcp("move_files", **args, approval_code=prev["approval_code"])
+    assert not exists(a) and exists(new[0]) and (uuid_of(new[0]), uuid_of(new[1])) == ids
+    assert mcp("get_item", type="content", id=g)["felder"]["multiSRC"] == new
+    assert next(d for d in mcp("list_files", folder=f)["dateien"] if d["path"] == new[0])["bildtexte"]["de"]["title"] == "Bleibt"
+    mcp.fail("move_files", **args, approval_code=prev["approval_code"])
+
+
+def test_move_all_or_nothing(mcp, site):
+    a, f = picture(mcp), new_folder(mcp)
+    mcp.fail("move_files", paths=[a, "files/bilder/fehlt.jpg"], folder=f)
+    mcp.fail("move_files", paths=[a, a], folder=f)
+    mcp.fail("move_files", paths=[a], folder="files/bilder")
+    mcp.fail("move_files", paths=[], folder=f)
+    mcp.fail("move_files", paths=[a], folder="files/theme")
+    prev = mcp("move_files", paths=[a], folder=f)
+    shell(f"echo x > {f}/{a.split('/')[-1]}")  # inzwischen ist der Name im Ziel belegt
+    mcp.fail("move_files", paths=[a], folder=f, approval_code=prev["approval_code"])
+    assert exists(a) and shell(f"cat {f}/{a.split('/')[-1]}") == "x"
+
+
+def test_move_undone_when_later_file_fails(mcp, site):
+    a, b, f, src = picture(mcp), picture(mcp), new_folder(mcp), new_folder(mcp)
+    mcp.approve("move_files", paths=[b], folder=src)
+    b = src + "/" + b.split("/")[-1]
+    prev = mcp("move_files", paths=[a, b], folder=f)
+    shell(f"chmod 555 {src}")  # zweite Datei lässt sich nicht verschieben
+    try:
+        mcp.fail("move_files", paths=[a, b], folder=f, approval_code=prev["approval_code"])
+        assert exists(a) and exists(b) and uuid_of(a) and uuid_of(b) and not exists(f + "/" + a.split("/")[-1])
+    finally:
+        shell(f"chmod 755 {src}")
+
+
+def test_path_references_block_move_and_delete(mcp, site):
+    a, f = picture(mcp), new_folder(mcp)
+    p, art, c = new_page(mcp, site, "Pfad im Text")
+    sql(f"UPDATE tl_content SET text='<p><a href=\"{a}\">x</a></p>' WHERE id={c}")
+    assert str(c) in mcp.fail("move_files", paths=[a], folder=f)
+    assert str(c) in mcp.fail("delete_files", paths=[a])
+
+
+@pytest.mark.parametrize("place", ["templates/cmcp_test.html5", "files/cmcp_test.css"])
+def test_template_and_css_references_block(mcp, site, place):
+    a, f = picture(mcp), new_folder(mcp)
+    shell(f"mkdir -p templates 2>/dev/null; echo 'url({a.split('/')[-1]})' > {place}") if place.startswith("files") else subprocess.run(
+        ["docker", "exec", "-w", "/var/www/html", "cmcp-web", "sh", "-c", f"mkdir -p templates && echo '{a}' > {place}"], check=True)
+    try:
+        assert place in mcp.fail("delete_files", paths=[a])
+        assert place in mcp.fail("move_files", paths=[a], folder=f)
+    finally:
+        subprocess.run(["docker", "exec", "-w", "/var/www/html", "cmcp-web", "rm", place], check=True)
+
+
+def test_delete_files(mcp, site):
+    a, b = picture(mcp), picture(mcp)
+    prev = mcp("delete_files", paths=[a, b])
+    assert [d["path"] for d in prev["vorschau"]["dateien"]] == [a, b] and exists(a) and uuid_of(a)
+    done = mcp("delete_files", paths=[a, b], approval_code=prev["approval_code"])["ergebnis"]
+    assert not exists(a) and not exists(b) and not uuid_of(a) and not uuid_of(b)
+    kept = done["aufbewahrt_in"]
+    assert kept.startswith("var/") and exists(f"{kept}/{a}")
+    mcp.fail("delete_files", paths=[a, b], approval_code=prev["approval_code"])
+
+
+def test_deleted_files_purged_after_30_days(mcp, site):
+    old = "var/claude-mcp-trash/20200101-000000-abcdef"
+    shell(f"mkdir -p {old}/files && echo x > {old}/files/a.jpg")
+    mcp.approve("delete_files", paths=[picture(mcp)])
+    assert not exists(old)
+
+
+def test_delete_refuses_used_files(mcp, site):
+    a, b = picture(mcp), picture(mcp)
+    art = new_page(mcp, site, "Galerie")[1]
+    g = mcp("create_item", type="content", parent_id=art, parent_type="article", fields={"type": "gallery", "multiSRC": [a]})["angelegt"]["id"]
+    assert str(g) in mcp.fail("delete_files", paths=[b, a])  # auch wenn das Element unsichtbar ist
+    prev = mcp("delete_files", paths=[b])
+    sql(f"UPDATE tl_content c, tl_files f SET c.singleSRC=f.uuid WHERE c.id={g} AND f.path='{b}'")
+    assert str(g) in mcp.fail("delete_files", paths=[b], approval_code=prev["approval_code"])
+    assert exists(a) and exists(b)
+
+
+def test_files_shown_as_whole_folder(mcp, site):
+    f, other = new_folder(mcp), new_folder(mcp)
+    p = requests.post(mcp("create_upload_link", folder=f)["link"], files={"file": ("a.jpg", jpeg())}).json()["path"]
+    c = new_page(mcp, site, "Ordnergalerie")[2]
+    sql(f"UPDATE tl_content c, tl_files f SET c.multiSRC=CONCAT('a:1:{{i:0;s:16:\"',f.uuid,'\";}}') WHERE c.id={c} AND f.path='{f}'")
+    assert str(c) in mcp.fail("delete_files", paths=[p])
+    assert str(c) in mcp("move_files", paths=[p], folder=other)["vorschau"]["dateien"][0]["achtung"]
+
+
+def test_folder_permissions_are_no_usage(mcp, site):
+    f = new_folder(mcp)
+    p = requests.post(mcp("create_upload_link", folder=f)["link"], files={"file": ("a.jpg", jpeg())}).json()["path"]
+    sql(f"INSERT INTO tl_user_group (tstamp,name,filemounts) SELECT 1,'Redaktion',CONCAT('a:1:{{i:0;s:16:\"',uuid,'\";}}') FROM tl_files WHERE path='{f}'")
+    try:
+        mcp.approve("delete_files", paths=[p])
+    finally:
+        sql("DELETE FROM tl_user_group WHERE name='Redaktion'")
+
+
+def test_similar_file_name_in_css_is_no_usage(mcp, site):
+    f = new_folder(mcp)
+    p = requests.post(mcp("create_upload_link", folder=f)["link"], files={"file": ("bild7.jpg", jpeg())}).json()["path"]
+    shell("echo 'url(altbild7.jpg)' > files/cmcp_test.css")
+    try:
+        mcp.approve("delete_files", paths=[p])
+    finally:
+        shell("rm files/cmcp_test.css")
+
+
+def test_move_refreshes_cached_page(mcp, site):
+    a, f = picture(mcp), new_folder(mcp)
+    p, art, c = new_page(mcp, site, "Cache" + secrets.token_hex(3))
+    d = mcp("create_item", type="content", parent_id=art, parent_type="article", fields={"type": "image", "singleSRC": a, "fullsize": True})["angelegt"]["id"]
+    mcp.approve("set_published", type="content", id=d, published=True)
+    sql(f"UPDATE tl_page SET includeCache=1, cache=3600, clientCache=0 WHERE id={p}")
+    url = mcp("get_item", type="page", id=p)["url"]
+    assert a in requests.get(url).text
+    assert "fresh" in requests.get(url).headers.get("Contao-Cache", ""), "Test braucht eine zwischengespeicherte Seite"
+    mcp.approve("move_files", paths=[a], folder=f)
+    assert f + "/" + a.split("/")[-1] in requests.get(url).text
+
+
+def test_25_files_in_time(mcp, site):
+    f, link = new_folder(mcp), mcp("create_upload_link", folder="files/bilder")["link"]
+    b = io.BytesIO(); __import__("PIL.Image").Image.new("RGB", (20, 20)).save(b, "PNG")
+    paths = [requests.post(link, files={"file": ("viele.png", b.getvalue())}).json()["path"] for _ in range(25)]
+    start = time.time()
+    mcp.approve("move_files", paths=paths, folder=f)
+    assert time.time() - start < 10
+
+
+@pytest.mark.parametrize("path", ["files/theme/geheim.jpg", "files/bilder", "files/cmcp.css", "files/bilder/../../var/x.jpg", "files/bilder/.public", "templates/a.jpg"])
+def test_file_tools_reject(mcp, site, path):
+    subprocess.run(["docker", "exec", "-w", "/var/www/html", "cmcp-web", "sh", "-c", "echo x > files/cmcp.css; echo x > files/theme/geheim.jpg; php vendor/bin/contao-console contao:filesync -q; chown -R www-data:www-data files var"], check=True)
+    f = new_folder(mcp)
+    assert "Werkzeug" not in mcp.fail("delete_files", paths=[path])
+    assert "Werkzeug" not in mcp.fail("move_files", paths=[path], folder=f)
+
+
+def test_file_tools_need_write_access(browser, site):
+    m = Mcp(connect(browser, "read")["access_token"])
+    for tool, a in (("create_folder", dict(path="files/bilder/x")), ("move_files", dict(paths=["files/bilder/a.jpg"], folder="files/bilder")), ("delete_files", dict(paths=["files/bilder/a.jpg"]))):
+        assert "nur lesen" in m.fail(tool, **a)
+
+
 # ------------------------------------------------------------ Bundle-Einstellungen
 
 def test_config_is_used(mcp, site):
